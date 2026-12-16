@@ -880,6 +880,8 @@ class Model:
         event_based: bool | None = None,
         export_model_xml: bool = True,
         apply_tally_results: bool = False,
+        gpu: bool = False,
+        gpu_options: dict[str, Any] | None = None,
         **export_kwargs,
     ) -> Path:
         """Run OpenMC
@@ -936,6 +938,13 @@ class Model:
             model's tally objects.
 
             .. versionadded:: 0.15.1
+        gpu : bool, optional
+            Run the transport simulation using the Python-native PyTorch/Triton
+            GPU backend (:mod:`openmc.gpu`). Defaults to False.
+        gpu_options : dict, optional
+            Optional keyword arguments forwarded to :func:`openmc.gpu.run_model`
+            (e.g., ``precision``, ``steps_per_chunk``, ``block_size``,
+            ``sort_active``, ``warmup``, ``device``).
         **export_kwargs
             Keyword arguments passed to either :meth:`Model.export_to_model_xml`
             or :meth:`Model.export_to_xml`.
@@ -962,7 +971,16 @@ class Model:
             existing = {sp: sp.stat().st_mtime_ns
                         for sp in output_dir.glob('statepoint.*.h5')}
 
-            if self.is_initialized:
+            if gpu:
+                opts = dict(gpu_options) if gpu_options is not None else {}
+                last_statepoint = openmc.gpu.run_model(
+                    self,
+                    particles=particles,
+                    cwd=output_dir,
+                    output=output,
+                    **opts,
+                )
+            elif self.is_initialized:
                 # Handle the run options as applicable
                 # First dont allow ones that must be set via init
                 for arg_name, arg, default in zip(
@@ -1002,13 +1020,14 @@ class Model:
                            event_based, path_input)
 
             # Return the last statepoint written
-            for sp in output_dir.glob('statepoint.*.h5'):
-                mtime = sp.stat().st_mtime_ns
-                if existing.get(sp) == mtime:
-                    continue
-                if last_statepoint is None or mtime >= last_mtime:
-                    last_mtime = mtime
-                    last_statepoint = sp
+            if not gpu:
+                for sp in output_dir.glob('statepoint.*.h5'):
+                    mtime = sp.stat().st_mtime_ns
+                    if existing.get(sp) == mtime:
+                        continue
+                    if last_statepoint is None or mtime >= last_mtime:
+                        last_mtime = mtime
+                        last_statepoint = sp
 
         if apply_tally_results:
             self.apply_tally_results(last_statepoint)

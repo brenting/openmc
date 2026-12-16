@@ -41,6 +41,7 @@ from .config import *
 from openmc.model import Model, SearchResult
 
 from . import examples
+from . import gpu
 
 
 __version__ = importlib.metadata.version("openmc")

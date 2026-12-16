@@ -278,7 +278,7 @@ def calculate_volumes(threads=None, output=True, cwd='.',
 def run(particles=None, threads=None, geometry_debug=False,
         restart_file=None, tracks=False, output=True, cwd='.',
         openmc_exec='openmc', mpi_args=None, event_based=False,
-        path_input=None):
+        path_input=None, gpu=False, gpu_options=None):
     """Run an OpenMC simulation.
 
     Parameters
@@ -318,6 +318,11 @@ def run(particles=None, threads=None, geometry_debug=False,
         OpenMC executable to read.
 
         .. versionadded:: 0.13.3
+    gpu : bool, optional
+        Run the simulation using the Python-native GPU backend (:mod:`openmc.gpu`).
+        Defaults to False.
+    gpu_options : dict, optional
+        Optional keyword arguments forwarded to :func:`openmc.gpu.run_model`.
 
     Raises
     ------
@@ -325,6 +330,55 @@ def run(particles=None, threads=None, geometry_debug=False,
         If the `openmc` executable returns a non-zero status
 
     """
+
+    if gpu:
+        from pathlib import Path
+        import lxml.etree as ET
+
+        cwd_path = Path(cwd)
+        if path_input is not None:
+            p = Path(path_input)
+            if p.is_file():
+                xml_mat_path = p
+                model = openmc.Model.from_model_xml(p)
+            else:
+                model_xml = p / 'model.xml'
+                if model_xml.exists():
+                    xml_mat_path = model_xml
+                    model = openmc.Model.from_model_xml(model_xml)
+                else:
+                    xml_mat_path = p / 'materials.xml'
+                    model = openmc.Model.from_xml(
+                        geometry=p / 'geometry.xml',
+                        materials=xml_mat_path,
+                        settings=p / 'settings.xml',
+                        tallies=(p / 'tallies.xml') if (p / 'tallies.xml').exists() else None,
+                    )
+        else:
+            model_xml = cwd_path / 'model.xml'
+            if model_xml.exists():
+                xml_mat_path = model_xml
+                model = openmc.Model.from_model_xml(model_xml)
+            else:
+                xml_mat_path = cwd_path / 'materials.xml'
+                model = openmc.Model.from_xml(
+                    geometry=cwd_path / 'geometry.xml',
+                    materials=xml_mat_path,
+                    settings=cwd_path / 'settings.xml',
+                    tallies=(cwd_path / 'tallies.xml') if (cwd_path / 'tallies.xml').exists() else None,
+                )
+        # Material.from_xml_element does not populate <macroscopic> elements
+        if xml_mat_path.exists():
+            tree = ET.parse(str(xml_mat_path))
+            mats_by_id = {m.id: m for m in model.materials}
+            for mat_elem in tree.findall('.//material'):
+                mid = int(mat_elem.get('id'))
+                mac = mat_elem.find('macroscopic')
+                if mac is not None and mid in mats_by_id and mats_by_id[mid]._macroscopic is None:
+                    mats_by_id[mid].add_macroscopic(mac.get('name'))
+        opts = dict(gpu_options) if gpu_options is not None else {}
+        openmc.gpu.run_model(model, particles=particles, cwd=cwd_path, output=output, **opts)
+        return
 
     args = _process_CLI_arguments(
         volume=False, geometry_debug=geometry_debug, particles=particles,
