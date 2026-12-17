@@ -487,3 +487,141 @@ def test_gpu_nested_lattice_transport_zero_lost(tmp_path):
             sp_g.keff.std_dev, sp_c.keff.std_dev
         )
         assert z_k < 3.5, f"Nested lattice k_eff mismatch: CPU={sp_c.keff}, GPU={sp_g.keff}, z={z_k:.2f}"
+
+
+def test_gpu_device_resolution():
+    """Verify resolve_devices handles auto, explicit lists, comma strings, num_gpus, and free-VRAM filtering."""
+    import torch
+
+    n_avail = torch.cuda.device_count()
+    auto_devs = openmc.gpu.resolve_devices("auto")
+    assert len(auto_devs) == n_avail
+    assert all(d.type == "cuda" for d in auto_devs)
+
+    one_dev = openmc.gpu.resolve_devices("auto", num_gpus=1)
+    assert len(one_dev) == 1
+
+    explicit = openmc.gpu.resolve_devices(["cuda:0", "cuda:0"])
+    assert len(explicit) == 2 and all(d.index == 0 for d in explicit)
+
+    comma = openmc.gpu.resolve_devices("0,0")
+    assert len(comma) == 2 and all(d.index == 0 for d in comma)
+
+    low_mem = openmc.gpu.resolve_devices("auto", min_free_memory_gb=0.01)
+    assert len(low_mem) >= 1
+
+    with pytest.raises(RuntimeError):
+        openmc.gpu.resolve_devices("auto", min_free_memory_gb=1e6)
+
+    with pytest.raises(ValueError):
+        openmc.gpu.resolve_devices("auto", num_gpus=n_avail + 5)
+
+
+@pytest.mark.parametrize("transport_mode", ["persistent", "chunked"])
+def test_gpu_persistent_vs_chunked_consistency(tmp_path, transport_mode):
+    """Verify both persistent and chunked FP64 transport modes match CPU OpenMC with 0 lost particles."""
+    cpu_dir = tmp_path / "cpu"
+    gpu_dir = tmp_path / f"gpu_{transport_mode}"
+
+    model_cpu = _build_nested_lattice_model(
+        particles=12_000, batches=35, inactive=10, seed=17, mgxs_path=cpu_dir / "mgxs.h5"
+    )
+    sp_cpu_path = model_cpu.run(
+        threads=8, cwd=cpu_dir, openmc_exec=OPENMC_EXEC, output=False
+    )
+
+    model_gpu = _build_nested_lattice_model(
+        particles=12_000, batches=35, inactive=10, seed=55, mgxs_path=gpu_dir / "mgxs.h5"
+    )
+    sp_gpu_path = model_gpu.run(
+        cwd=gpu_dir,
+        output=False,
+        gpu=True,
+        gpu_options={
+            "precision": "float64",
+            "transport_mode": transport_mode,
+            "block_size": 128,
+        },
+    )
+
+    with h5py.File(sp_gpu_path, "r") as fh:
+        assert int(fh.attrs.get("gpu_lost_particles", -1)) == 0
+        assert int(fh.attrs.get("gpu_max_event_kills", -1)) == 0
+        tm = fh.attrs.get("gpu_transport_mode", b"")
+        if isinstance(tm, bytes):
+            tm = tm.decode()
+        assert tm == transport_mode
+
+    with openmc.StatePoint(str(sp_cpu_path)) as sp_c, openmc.StatePoint(str(sp_gpu_path)) as sp_g:
+        z_k = abs(sp_g.keff.nominal_value - sp_c.keff.nominal_value) / np.hypot(
+            sp_g.keff.std_dev, sp_c.keff.std_dev
+        )
+        assert z_k < 3.5, f"{transport_mode} k_eff mismatch: CPU={sp_c.keff}, GPU={sp_g.keff}, z={z_k:.2f}"
+
+        tc = sp_c.get_tally(id=1)
+        tg = sp_g.get_tally(id=1)
+        mc, sc = tc.mean.ravel(), tc.std_dev.ravel()
+        mg, sg = tg.mean.ravel(), tg.std_dev.ravel()
+        nz = (mc > 1e-6) & (sc > 0) & (sg > 0)
+        zs = np.abs(mg[nz] - mc[nz]) / np.hypot(sg[nz], sc[nz])
+        assert np.mean(zs < 2.5) >= 0.85, f"{transport_mode} mesh tally consistency failed"
+
+
+@pytest.mark.parametrize(
+    "devices,load_balance",
+    [
+        (["cuda:0", "cuda:0"], False),
+        (["cuda:0", "cuda:0", "cuda:0"], True),
+    ],
+)
+def test_gpu_multi_gpu_workers_consistency(tmp_path, devices, load_balance):
+    """Exercise full MultiGPUSimulation (2 & 3 concurrent GPU streams, distributed Uniform
+    Combing, global tally reduction before sum_sq, adaptive load balancing) vs CPU OpenMC."""
+    cpu_dir = tmp_path / "cpu"
+    gpu_dir = tmp_path / f"mgpu_{len(devices)}_lb{int(load_balance)}"
+
+    model_cpu = _build_nested_lattice_model(
+        particles=15_000, batches=35, inactive=10, seed=21, mgxs_path=cpu_dir / "mgxs.h5"
+    )
+    sp_cpu_path = model_cpu.run(
+        threads=8, cwd=cpu_dir, openmc_exec=OPENMC_EXEC, output=False
+    )
+
+    model_gpu = _build_nested_lattice_model(
+        particles=15_000, batches=35, inactive=10, seed=63, mgxs_path=gpu_dir / "mgxs.h5"
+    )
+    sp_gpu_path = model_gpu.run(
+        cwd=gpu_dir,
+        output=False,
+        gpu=True,
+        gpu_options={
+            "precision": "float64",
+            "transport_mode": "persistent",
+            "devices": devices,
+            "load_balance": load_balance,
+            "block_size": 128,
+        },
+    )
+
+    with h5py.File(sp_gpu_path, "r") as fh:
+        assert int(fh.attrs.get("gpu_num_gpus", -1)) == len(devices)
+        assert int(fh.attrs.get("gpu_lost_particles", -1)) == 0
+        assert int(fh.attrs.get("gpu_max_event_kills", -1)) == 0
+
+    with openmc.StatePoint(str(sp_cpu_path)) as sp_c, openmc.StatePoint(str(sp_gpu_path)) as sp_g:
+        z_k = abs(sp_g.keff.nominal_value - sp_c.keff.nominal_value) / np.hypot(
+            sp_g.keff.std_dev, sp_c.keff.std_dev
+        )
+        assert z_k < 3.5, f"Multi-GPU ({len(devices)}) k_eff mismatch: CPU={sp_c.keff}, GPU={sp_g.keff}, z={z_k:.2f}"
+
+        # Verify global batch variance on mesh tally matches CPU closely
+        tc = sp_c.get_tally(id=1)
+        tg = sp_g.get_tally(id=1)
+        mc, sc = tc.mean.ravel(), tc.std_dev.ravel()
+        mg, sg = tg.mean.ravel(), tg.std_dev.ravel()
+        nz = (mc > 1e-6) & (sc > 0) & (sg > 0)
+        zs = np.abs(mg[nz] - mc[nz]) / np.hypot(sg[nz], sc[nz])
+        assert np.mean(zs < 2.5) >= 0.85, f"Multi-GPU mesh tally consistency failed"
+        # Check relative std_dev ratio is ~1.0 (confirms variance is computed on global batch, not per-GPU)
+        std_ratio = float(np.median(sg[nz] / sc[nz]))
+        assert 0.65 <= std_ratio <= 1.50, f"Unexpected multi-GPU std_dev ratio vs CPU: {std_ratio:.2f}"
