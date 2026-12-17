@@ -129,7 +129,12 @@ def _resolve_mgxs_path(model: openmc.Model, cwd: Path) -> Path:
     )
 
 
-def _extract_box_source(model: openmc.Model) -> tuple[tuple[float, ...], tuple[float, ...], bool]:
+def _extract_source_spec(
+    model: openmc.Model,
+    geom_ir: CompiledGeometry,
+    mgxs_ir: CompiledMGXS,
+) -> tuple[tuple[float, ...], tuple[float, ...], bool, np.ndarray | None, np.ndarray | None]:
+    """Extract Box/Point bounds, fissionable flag, optional domain cell mask, and MG energy CDF."""
     src = model.settings.source
     if isinstance(src, (list, tuple)):
         if len(src) != 1:
@@ -137,22 +142,115 @@ def _extract_box_source(model: openmc.Model) -> tuple[tuple[float, ...], tuple[f
         src = src[0]
     if src is None:
         bbox = model.geometry.bounding_box
-        return tuple(float(x) for x in bbox.lower_left), tuple(float(x) for x in bbox.upper_right), True
+        return (
+            tuple(float(x) for x in bbox.lower_left),
+            tuple(float(x) for x in bbox.upper_right),
+            True,
+            None,
+            None,
+        )
+
     space = getattr(src, "space", None)
+    constraints = getattr(src, "constraints", None) or {}
+    only_fiss = bool(constraints.get("fissionable", False)) or bool(
+        getattr(space, "only_fissionable", False)
+    )
+
     if isinstance(space, openmc.stats.Box):
         ll = tuple(float(x) for x in space.lower_left)
         ur = tuple(float(x) for x in space.upper_right)
-        constraints = getattr(src, "constraints", None) or {}
-        only_fiss = bool(constraints.get("fissionable", False)) or bool(
-            getattr(space, "only_fissionable", False)
-        )
-        return ll, ur, only_fiss
-    if isinstance(space, openmc.stats.Point):
+    elif isinstance(space, openmc.stats.Point):
         pt = tuple(float(x) for x in space.xyz)
-        return pt, pt, False
-    raise NotImplementedError(
-        f"Source spatial distribution {type(space).__name__} is not yet supported on GPU (use Box or Point)."
-    )
+        ll, ur = pt, pt
+    else:
+        raise NotImplementedError(
+            f"Source spatial distribution {type(space).__name__} is not yet supported on GPU (use Box or Point)."
+        )
+
+    # Optional spatial domain constraint (Cell / Material / Universe)
+    domain_mask: np.ndarray | None = None
+    domains = constraints.get("domain_ids") or constraints.get("domains") or []
+    domain_type = constraints.get("domain_type")
+    if domains:
+        domain_mask = np.zeros(max(1, geom_ir.n_cells), dtype=np.int32)
+        all_cells = model.geometry.get_all_cells()
+        all_univs = model.geometry.get_all_universes()
+        for dom in domains:
+            if isinstance(dom, openmc.Cell):
+                cidx = geom_ir.cell_id_to_idx.get(dom.id)
+                if cidx is not None:
+                    domain_mask[cidx] = 1
+            elif isinstance(dom, openmc.Material):
+                for cid, cell in all_cells.items():
+                    if isinstance(cell.fill, openmc.Material) and cell.fill.id == dom.id:
+                        cidx = geom_ir.cell_id_to_idx.get(cid)
+                        if cidx is not None:
+                            domain_mask[cidx] = 1
+            elif isinstance(dom, openmc.Universe):
+                for cid in dom.cells:
+                    cidx = geom_ir.cell_id_to_idx.get(cid)
+                    if cidx is not None:
+                        domain_mask[cidx] = 1
+            elif isinstance(dom, (int, np.integer)):
+                did = int(dom)
+                if domain_type == "cell":
+                    cidx = geom_ir.cell_id_to_idx.get(did)
+                    if cidx is not None:
+                        domain_mask[cidx] = 1
+                elif domain_type == "material":
+                    for cid, cell in all_cells.items():
+                        if isinstance(cell.fill, openmc.Material) and cell.fill.id == did:
+                            cidx = geom_ir.cell_id_to_idx.get(cid)
+                            if cidx is not None:
+                                domain_mask[cidx] = 1
+                elif domain_type == "universe":
+                    u = all_univs.get(did)
+                    if u is not None:
+                        for cid in u.cells:
+                            cidx = geom_ir.cell_id_to_idx.get(cid)
+                            if cidx is not None:
+                                domain_mask[cidx] = 1
+                else:
+                    raise NotImplementedError(
+                        f"Unsupported integer source domain constraint with domain_type={domain_type!r}."
+                    )
+            else:
+                raise NotImplementedError(
+                    f"Source domain constraint type {type(dom).__name__} is not supported on GPU."
+                )
+
+    # Optional energy distribution mapped to multi-group CDF (group 0 = highest energy)
+    energy_cdf: np.ndarray | None = None
+    energy = getattr(src, "energy", None)
+    if energy is not None:
+        G = mgxs_ir.n_groups
+        edges = mgxs_ir.group_edges_asc
+        if isinstance(energy, openmc.stats.Discrete):
+            xs = np.asarray(energy.x, dtype=np.float64)
+            ps = np.asarray(energy.p, dtype=np.float64)
+            g_probs = np.zeros(G, dtype=np.float64)
+            for e_val, p_val in zip(xs, ps):
+                b_asc = int(np.searchsorted(edges, float(e_val), side="right")) - 1
+                b_asc = min(max(b_asc, 0), G - 1)
+                g_idx = G - 1 - b_asc
+                g_probs[g_idx] += max(0.0, float(p_val))
+            psum = float(g_probs.sum())
+            if psum > 0.0:
+                energy_cdf = np.cumsum(g_probs / psum)
+                energy_cdf[-1] = 1.0
+        else:
+            # Fallback: use mean energy when available, else group 0
+            mean_e = getattr(energy, "mean", None)
+            if mean_e is not None:
+                b_asc = int(np.searchsorted(edges, float(mean_e), side="right")) - 1
+                b_asc = min(max(b_asc, 0), G - 1)
+                g_idx = G - 1 - b_asc
+                g_probs = np.zeros(G, dtype=np.float64)
+                g_probs[g_idx] = 1.0
+                energy_cdf = np.cumsum(g_probs)
+                energy_cdf[-1] = 1.0
+
+    return ll, ur, only_fiss, domain_mask, energy_cdf
 
 
 class GPUSimulation:
@@ -256,6 +354,24 @@ class GPUSimulation:
                 )
 
             self._allocate_buffers(self.source_capacity)
+            ll, ur, only_fiss, dom_mask, e_cdf = _extract_source_spec(
+                model, self.geom_ir, self.mgxs_ir
+            )
+            self._src_ll = ll
+            self._src_ur = ur
+            self._src_only_fiss = only_fiss
+            self._has_domain_mask = dom_mask is not None
+            self._domain_cell_mask = torch.as_tensor(
+                dom_mask if dom_mask is not None else np.ones(1, dtype=np.int32),
+                dtype=torch.int32,
+                device=self.device,
+            )
+            self._use_src_energy_cdf = e_cdf is not None
+            self._src_energy_cdf = torch.as_tensor(
+                e_cdf if e_cdf is not None else np.ones(self.mgxs_ir.n_groups, dtype=np.float64),
+                dtype=torch.float64,
+                device=self.device,
+            )
             torch.cuda.synchronize(self.device)
         self.time_init = time.perf_counter() - t_init0
 
@@ -273,6 +389,7 @@ class GPUSimulation:
             "HAS_QUAD": g.has_quad,
             "HAS_LATTICE": g.has_lattice,
             "HAS_TRANSLATION": g.has_translation,
+            "HAS_NEIGHBOR_LIST": g.has_neighbor_list,
         }
         if include_white:
             flags["HAS_WHITE_BC"] = g.has_white_bc
@@ -346,12 +463,13 @@ class GPUSimulation:
         self,
         n_particles: int | None = None,
         pid_offset: int | None = None,
+        source_gen_id: int = 0,
     ) -> None:
         n_p = self.n_particles if n_particles is None else int(n_particles)
         p_off = self.pid_offset if pid_offset is None else int(pid_offset)
-        ll, ur, only_fiss = _extract_box_source(self.model)
+        ll, ur, only_fiss = self._src_ll, self._src_ur, self._src_only_fiss
         with torch.cuda.device(self.device):
-            self._seed_rng(0, n_particles=n_p, pid_offset=p_off)
+            self._seed_rng(source_gen_id, n_particles=n_p, pid_offset=p_off)
             g = self.geom_ir
             m = self.mgxs_ir
             grid = (triton.cdiv(n_p, self.block_size),)
@@ -362,6 +480,8 @@ class GPUSimulation:
                 n_p,
                 ll[0], ll[1], ll[2], ur[0], ur[1], ur[2],
                 1 if only_fiss else 0,
+                1 if self._has_domain_mask else 0, self._domain_cell_mask,
+                1 if self._use_src_energy_cdf else 0, self._src_energy_cdf,
                 g.root_universe_idx,
                 g.surf_type, g.surf_bc, g.surf_albedo,
                 g.surf_c0, g.surf_c1, g.surf_c2, g.surf_c3,
@@ -374,6 +494,7 @@ class GPUSimulation:
                 g.lat_llx, g.lat_lly, g.lat_llz,
                 g.lat_px, g.lat_py, g.lat_pz,
                 g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
+                g.surf_nb_start, g.surf_nb_count, g.surf_nb_cells, g.surf_nb_univs,
                 m.xs_fissionable, m.xs_chi_cdf,
                 N_GROUPS=m.n_groups,
                 MAX_LEVELS=g.max_coord_levels,
@@ -523,6 +644,7 @@ class GPUSimulation:
                     g.lat_llx, g.lat_lly, g.lat_llz,
                     g.lat_px, g.lat_py, g.lat_pz,
                     g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
+                    g.surf_nb_start, g.surf_nb_count, g.surf_nb_cells, g.surf_nb_univs,
                     m.xs_total, m.xs_absorption, m.xs_fission, m.xs_nu_fission, m.xs_scatter,
                     m.xs_weight_mult, m.xs_scatter_cdf, m.xs_chi_cdf,
                     m.xs_inv_total, m.xs_inv_total64, m.xs_kcol_ratio, m.xs_kabs_ratio, m.xs_abs_prob,
@@ -603,6 +725,7 @@ class GPUSimulation:
                         g.lat_llx, g.lat_lly, g.lat_llz,
                         g.lat_px, g.lat_py, g.lat_pz,
                         g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
+                        g.surf_nb_start, g.surf_nb_count, g.surf_nb_cells, g.surf_nb_univs,
                         m.xs_total, m.xs_absorption, m.xs_fission, m.xs_nu_fission, m.xs_scatter,
                         m.xs_weight_mult, m.xs_scatter_cdf, m.xs_chi_cdf,
                         m.xs_inv_total, m.xs_inv_total64, m.xs_kcol_ratio, m.xs_kabs_ratio, m.xs_abs_prob,
@@ -693,6 +816,7 @@ class GPUSimulation:
                 g.lat_llx, g.lat_lly, g.lat_llz,
                 g.lat_px, g.lat_py, g.lat_pz,
                 g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
+                g.surf_nb_start, g.surf_nb_count, g.surf_nb_cells, g.surf_nb_univs,
                 MAX_LEVELS=g.max_coord_levels,
                 BLOCK=self.block_size,
                 USE_FP64=self.use_fp64,
@@ -744,8 +868,9 @@ class GPUSimulation:
         torch.cuda.synchronize(self.device)
         t_total0 = time.perf_counter()
 
-        self._init_source()
-        torch.cuda.synchronize(self.device)
+        if self.is_eigenvalue:
+            self._init_source(source_gen_id=0)
+            torch.cuda.synchronize(self.device)
 
         host_rng = np.random.default_rng(self.seed + 987654321)
 
@@ -782,11 +907,19 @@ class GPUSimulation:
                 print(" ====================>     K EIGENVALUE SIMULATION (GPU)     <====================")
                 print("  Bat./Gen.      k       Entropy         Average k ")
                 print("  =========   ========   ========   ====================")
+            else:
+                print(" ====================>     FIXED SOURCE TRANSPORT (GPU)      <====================")
 
         for b in range(1, self.n_batches + 1):
             is_active = (b > self.n_inactive)
             torch.cuda.synchronize(self.device)
             tb0 = time.perf_counter()
+
+            if not self.is_eigenvalue:
+                tsrc0 = time.perf_counter()
+                self._init_source(source_gen_id=1_000_000 + b)
+                torch.cuda.synchronize(self.device)
+                time_bank += time.perf_counter() - tsrc0
 
             tt0 = time.perf_counter()
             gt_vals, n_fiss = self._run_generation(b - 1, keff, score_tallies=is_active)
@@ -842,11 +975,14 @@ class GPUSimulation:
             else:
                 time_inactive += tb_dt
 
-            if output and self.is_eigenvalue:
-                if is_active and n_realizations > 1:
-                    print(f"     {b:4d}/1    {k_tl:7.5f}   {H:8.5f}    {k_mean:7.5f} +/- {k_std:7.5f}")
+            if output:
+                if self.is_eigenvalue:
+                    if is_active and n_realizations > 1:
+                        print(f"     {b:4d}/1    {k_tl:7.5f}   {H:8.5f}    {k_mean:7.5f} +/- {k_std:7.5f}")
+                    else:
+                        print(f"     {b:4d}/1    {k_tl:7.5f}   {H:8.5f}")
                 else:
-                    print(f"     {b:4d}/1    {k_tl:7.5f}   {H:8.5f}")
+                    print(f" Simulating batch {b}")
 
         diag_cpu = self.diag.detach().cpu().numpy()
         self.lost_particles = int(diag_cpu[0])
@@ -951,12 +1087,12 @@ class GPUSimulation:
             print(f" Lost particles / max-event kills  = {self.lost_particles} / {self.max_event_kills}")
             if self.is_eigenvalue:
                 print(f" Combined k-effective              = {k_combined[0]:.5f} +/- {k_combined[1]:.5f}")
-                leak_mean = gt_sum[3] / max(1, n_realizations)
-                leak_std = (
-                    math.sqrt(max(0.0, (gt_sum_sq[3] / n_realizations - leak_mean ** 2) / (n_realizations - 1)))
-                    if n_realizations > 1
-                    else 0.0
-                )
-                print(f" Leakage Fraction                  = {leak_mean:.5f} +/- {leak_std:.5f}")
+            leak_mean = gt_sum[3] / max(1, n_realizations)
+            leak_std = (
+                math.sqrt(max(0.0, (gt_sum_sq[3] / n_realizations - leak_mean ** 2) / (n_realizations - 1)))
+                if n_realizations > 1
+                else 0.0
+            )
+            print(f" Leakage Fraction                  = {leak_mean:.5f} +/- {leak_std:.5f}")
 
         return sp_path

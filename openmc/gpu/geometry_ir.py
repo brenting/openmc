@@ -102,6 +102,12 @@ class CompiledGeometry:
     lat_univ_offset: torch.Tensor
     lat_univs: torch.Tensor
 
+    # Surface-to-cell neighbor adjacency CSR tables (for O(1) large-universe crossings)
+    surf_nb_start: torch.Tensor
+    surf_nb_count: torch.Tensor
+    surf_nb_cells: torch.Tensor
+    surf_nb_univs: torch.Tensor
+
     # Compile-time feature flags for Triton dead-code elimination
     has_xplane: bool = True
     has_yplane: bool = True
@@ -115,6 +121,7 @@ class CompiledGeometry:
     has_white_bc: bool = False
     has_lattice: bool = False
     has_translation: bool = False
+    has_neighbor_list: bool = False
 
 
 def _region_to_rpn(region, surf_id_to_idx: dict[int, int], tokens: list[int], surfs_seen: set[int]):
@@ -207,6 +214,10 @@ def compile_geometry(
     root = geometry.root_universe
     if root is None:
         raise ValueError("Geometry has no root_universe.")
+
+    # Match OpenMC's Geometry.to_xml_element(): merge redundant surfaces when requested
+    if getattr(geometry, "merge_surfaces", False):
+        geometry.remove_redundant_surfaces()
 
     # Collect all reachable universes, cells, lattices, surfaces
     all_universes = geometry.get_all_universes()
@@ -401,6 +412,38 @@ def compile_geometry(
 
     max_levels = _depth(root_idx)
 
+    # Build surface-to-cell neighbor CSR lists (only for surfaces with <= 16 incident cells)
+    surf_incident: list[list[tuple[int, int]]] = [[] for _ in range(max(1, n_surf))]
+    for uidx in range(n_univ):
+        ust = int(u_cell_start[uidx])
+        ucnt = int(u_cell_count[uidx])
+        for k in range(ust, ust + ucnt):
+            cidx = u_cells_list[k]
+            sst = int(c_surf_start[cidx])
+            scnt = int(c_surf_count[cidx])
+            for m in range(sst, sst + scnt):
+                sidx = cell_surfs_list[m]
+                surf_incident[sidx].append((cidx, uidx))
+
+    s_nb_start = np.zeros(max(1, n_surf), dtype=np.int32)
+    s_nb_count = np.zeros(max(1, n_surf), dtype=np.int32)
+    nb_cells_list: list[int] = []
+    nb_univs_list: list[int] = []
+    for sidx in range(n_surf):
+        inc = surf_incident[sidx]
+        if 0 < len(inc) <= 16:
+            s_nb_start[sidx] = len(nb_cells_list)
+            s_nb_count[sidx] = len(inc)
+            for cidx, uidx in inc:
+                nb_cells_list.append(cidx)
+                nb_univs_list.append(uidx)
+
+    max_univ_cells = int(u_cell_count.max()) if n_univ > 0 else 0
+    has_neighbor_list = bool(max_univ_cells > 8 and len(nb_cells_list) > 0)
+    if not nb_cells_list:
+        nb_cells_list = [0]
+        nb_univs_list = [-1]
+
     def _ti(arr):
         return torch.as_tensor(arr, dtype=torch.int32, device=device)
 
@@ -467,6 +510,10 @@ def compile_geometry(
         lat_outer_univ=_ti(l_outer),
         lat_univ_offset=_ti(l_offset),
         lat_univs=_ti(np.array(l_univs_list, dtype=np.int32)),
+        surf_nb_start=_ti(s_nb_start),
+        surf_nb_count=_ti(s_nb_count),
+        surf_nb_cells=_ti(np.array(nb_cells_list, dtype=np.int32)),
+        surf_nb_univs=_ti(np.array(nb_univs_list, dtype=np.int32)),
         has_xplane=has_xplane,
         has_yplane=has_yplane,
         has_zplane=has_zplane,
@@ -479,4 +526,5 @@ def compile_geometry(
         has_white_bc=has_white_bc,
         has_lattice=has_lattice,
         has_translation=has_translation,
+        has_neighbor_list=has_neighbor_list,
     )

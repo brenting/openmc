@@ -391,18 +391,21 @@ class MultiGPUSimulation:
         self._sync_all_streams()
         t_total0 = time.perf_counter()
 
-        # Parallel initial source sampling with disjoint pid_offsets
-        with ThreadPoolExecutor(max_workers=self.num_gpus) as pool:
-            def _init_worker(k: int) -> None:
-                with torch.cuda.device(self.workers[k].device), torch.cuda.stream(self.streams[k]):
-                    self.workers[k]._init_source(
-                        n_particles=self.worker_counts[k],
-                        pid_offset=self.worker_offsets[k],
-                    )
-            futs = [pool.submit(_init_worker, k) for k in range(self.num_gpus)]
-            for f in futs:
-                f.result()
-        self._sync_all_streams()
+        # Parallel initial source sampling with disjoint pid_offsets (eigenvalue only;
+        # fixed source resamples fresh independent sites per batch).
+        if self.is_eigenvalue:
+            with ThreadPoolExecutor(max_workers=self.num_gpus) as pool:
+                def _init_worker(k: int) -> None:
+                    with torch.cuda.device(self.workers[k].device), torch.cuda.stream(self.streams[k]):
+                        self.workers[k]._init_source(
+                            n_particles=self.worker_counts[k],
+                            pid_offset=self.worker_offsets[k],
+                            source_gen_id=0,
+                        )
+                futs = [pool.submit(_init_worker, k) for k in range(self.num_gpus)]
+                for f in futs:
+                    f.result()
+            self._sync_all_streams()
 
         host_rng = np.random.default_rng(self.seed + 987654321)
         keff = 1.0
@@ -445,6 +448,23 @@ class MultiGPUSimulation:
                 tb0 = time.perf_counter()
 
                 # Launch all K GPUs concurrently on dedicated streams
+                if not self.is_eigenvalue:
+                    tsrc0 = time.perf_counter()
+                    def _resample_worker(k: int) -> None:
+                        w = self.workers[k]
+                        st = self.streams[k]
+                        with torch.cuda.device(w.device), torch.cuda.stream(st):
+                            w._init_source(
+                                n_particles=self.worker_counts[k],
+                                pid_offset=self.worker_offsets[k],
+                                source_gen_id=1_000_000 + b,
+                            )
+                        st.synchronize()
+                    rfuts = [pool.submit(_resample_worker, k) for k in range(self.num_gpus)]
+                    for f in rfuts:
+                        f.result()
+                    time_bank += time.perf_counter() - tsrc0
+
                 tt0 = time.perf_counter()
                 worker_times = [0.0] * self.num_gpus
 
@@ -859,8 +879,9 @@ class DistributedGPUSimulation:
 
         torch.cuda.synchronize(self.device)
         t_total0 = time.perf_counter()
-        self.worker._init_source()
-        torch.cuda.synchronize(self.device)
+        if self.is_eigenvalue:
+            self.worker._init_source(source_gen_id=0)
+            torch.cuda.synchronize(self.device)
 
         # Identical host RNG on every rank so global Uniform Combing teeth match
         host_rng = np.random.default_rng(self.seed + 987654321)
@@ -886,6 +907,12 @@ class DistributedGPUSimulation:
             is_active = (b > self.n_inactive)
             torch.cuda.synchronize(self.device)
             tb0 = time.perf_counter()
+
+            if not self.is_eigenvalue:
+                tsrc0 = time.perf_counter()
+                self.worker._init_source(source_gen_id=1_000_000 + b)
+                torch.cuda.synchronize(self.device)
+                time_bank += time.perf_counter() - tsrc0
 
             tt0 = time.perf_counter()
             self.worker._run_generation_async(b - 1, keff, score_tallies=is_active)

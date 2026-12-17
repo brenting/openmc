@@ -143,6 +143,10 @@ def compile_mgxs(
         xs_scatt_cdf = np.zeros((n_mats, n_groups, n_groups), dtype=np.float64)
         xs_chi_cdf = np.zeros((n_mats, n_groups, n_groups), dtype=np.float64)
 
+        # Cache decoded HDF5 datasets by (macroscopic_name, temp_k) for fast compilation
+        # when models contain thousands of materials sharing a macroscopic dataset.
+        macro_cache: dict[tuple[str, float], tuple] = {}
+
         for mi, mat in enumerate(mat_list):
             macro_val = getattr(mat, "_macroscopic", None)
             if not macro_val:
@@ -162,52 +166,67 @@ def compile_mgxs(
 
             for macro in macros:
                 mname = macro.name if hasattr(macro, "name") else str(macro)
-                if mname not in fh:
-                    raise KeyError(f"Macroscopic dataset '{mname}' not found in {mgxs_path}")
-                mg = fh[mname]
-                order = int(mg.attrs.get("order", 0))
-                sfmt = mg.attrs.get("scatter_format", b"legendre")
-                if isinstance(sfmt, bytes):
-                    sfmt = sfmt.decode()
-                sfmt = sfmt.strip().lower()
-                rep = mg.attrs.get("representation", b"isotropic")
-                if isinstance(rep, bytes):
-                    rep = rep.decode()
-                if rep.strip().lower() != "isotropic":
-                    raise NotImplementedError(
-                        f"Angle-dependent MGXS representation '{rep}' is not yet supported on GPU."
-                    )
+                ckey = (mname, mat_temp)
+                cached = macro_cache.get(ckey)
+                if cached is None:
+                    if mname not in fh:
+                        raise KeyError(f"Macroscopic dataset '{mname}' not found in {mgxs_path}")
+                    mg = fh[mname]
+                    order = int(mg.attrs.get("order", 0))
+                    sfmt = mg.attrs.get("scatter_format", b"legendre")
+                    if isinstance(sfmt, bytes):
+                        sfmt = sfmt.decode()
+                    sfmt = sfmt.strip().lower()
+                    rep = mg.attrs.get("representation", b"isotropic")
+                    if isinstance(rep, bytes):
+                        rep = rep.decode()
+                    if rep.strip().lower() != "isotropic":
+                        raise NotImplementedError(
+                            f"Angle-dependent MGXS representation '{rep}' is not yet supported on GPU."
+                        )
 
-                tg = _select_temp_group(mg, mat_temp)
-                xs_total[mi] += density_scale * np.asarray(tg["total"][()], dtype=np.float64)
-                xs_abs[mi] += density_scale * np.asarray(tg["absorption"][()], dtype=np.float64)
+                    tg = _select_temp_group(mg, mat_temp)
+                    c_tot = np.asarray(tg["total"][()], dtype=np.float64)
+                    c_abs = np.asarray(tg["absorption"][()], dtype=np.float64)
+                    c_smat, c_mmat = _decode_scatter_p0(tg, n_groups, order, sfmt)
+                    c_smat_p0 = c_smat / c_mmat
 
-                smat, mmat = _decode_scatter_p0(tg, n_groups, order, sfmt)
-                smat_acc += density_scale * smat
-                smat_p0_acc += density_scale * (smat / mmat)
+                    c_has_fiss = bool(mg.attrs.get("fissionable", False)) or "nu-fission" in tg
+                    c_fiss = np.zeros(n_groups, dtype=np.float64)
+                    c_nf_row = np.zeros(n_groups, dtype=np.float64)
+                    c_chi_mat = np.zeros((n_groups, n_groups), dtype=np.float64)
+                    if c_has_fiss:
+                        if "fission" in tg:
+                            c_fiss = np.asarray(tg["fission"][()], dtype=np.float64)
+                        nf = np.asarray(tg["nu-fission"][()], dtype=np.float64)
+                        if nf.ndim == 2:
+                            c_nf_row = nf.sum(axis=1)
+                            c_chi_mat = nf
+                        else:
+                            c_nf_row = nf
+                            if "chi" in tg:
+                                chi_vec = np.asarray(tg["chi"][()], dtype=np.float64)
+                            elif "chi-prompt" in tg:
+                                chi_vec = np.asarray(tg["chi-prompt"][()], dtype=np.float64)
+                            else:
+                                raise ValueError(f"Fissionable dataset '{mname}' has no chi vector.")
+                            if chi_vec.ndim == 1:
+                                c_chi_mat = nf[:, None] * chi_vec[None, :]
+                            else:
+                                c_chi_mat = nf[:, None] * chi_vec
+                    cached = (c_tot, c_abs, c_smat, c_smat_p0, c_has_fiss, c_fiss, c_nf_row, c_chi_mat)
+                    macro_cache[ckey] = cached
 
-                if bool(mg.attrs.get("fissionable", False)) or "nu-fission" in tg:
+                c_tot, c_abs, c_smat, c_smat_p0, c_has_fiss, c_fiss, c_nf_row, c_chi_mat = cached
+                xs_total[mi] += density_scale * c_tot
+                xs_abs[mi] += density_scale * c_abs
+                smat_acc += density_scale * c_smat
+                smat_p0_acc += density_scale * c_smat_p0
+                if c_has_fiss:
                     has_fiss = True
-                    if "fission" in tg:
-                        xs_fiss[mi] += density_scale * np.asarray(tg["fission"][()], dtype=np.float64)
-                    nf = np.asarray(tg["nu-fission"][()], dtype=np.float64)
-                    if nf.ndim == 2:
-                        # Matrix form nu_fission[gin, gout]
-                        row_sum = nf.sum(axis=1)
-                        xs_nufiss[mi] += density_scale * row_sum
-                        chi_acc += density_scale * nf
-                    else:
-                        xs_nufiss[mi] += density_scale * nf
-                        if "chi" in tg:
-                            chi_vec = np.asarray(tg["chi"][()], dtype=np.float64)
-                        elif "chi-prompt" in tg:
-                            chi_vec = np.asarray(tg["chi-prompt"][()], dtype=np.float64)
-                        else:
-                            raise ValueError(f"Fissionable dataset '{mname}' has no chi vector.")
-                        if chi_vec.ndim == 1:
-                            chi_acc += density_scale * nf[:, None] * chi_vec[None, :]
-                        else:
-                            chi_acc += density_scale * nf[:, None] * chi_vec
+                    xs_fiss[mi] += density_scale * c_fiss
+                    xs_nufiss[mi] += density_scale * c_nf_row
+                    chi_acc += density_scale * c_chi_mat
 
             # Normalize scatter rows (matches OpenMC ScattData::base_init)
             for gin in range(n_groups):

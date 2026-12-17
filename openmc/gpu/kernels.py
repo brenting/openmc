@@ -412,6 +412,7 @@ def _locate_and_distance(
     lat_llx_ptr, lat_lly_ptr, lat_llz_ptr,
     lat_px_ptr, lat_py_ptr, lat_pz_ptr,
     lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
+    surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
     MAX_LEVELS: tl.constexpr,
     INF_DIST: tl.constexpr,
     COINC_TOL: tl.constexpr,
@@ -428,6 +429,7 @@ def _locate_and_distance(
     HAS_QUAD: tl.constexpr,
     HAS_LATTICE: tl.constexpr,
     HAS_TRANSLATION: tl.constexpr,
+    HAS_NEIGHBOR_LIST: tl.constexpr,
 ):
     """Locate particle through CSG/Universe/RectLattice hierarchy and find distance to boundary."""
     F_DTYPE = rx.dtype
@@ -461,6 +463,32 @@ def _locate_and_distance(
         u_count = tl.load(univ_cell_count_ptr + curr_u, mask=still_desc, other=0)
 
         found_c = tl.full(rx.shape, -1, tl.int32)
+        if HAS_NEIGHBOR_LIST:
+            try_nb = still_desc & (last_surf >= 0)
+            if tl.sum(try_nb.to(tl.int32), axis=0) > 0:
+                ls_safe = tl.where(try_nb, last_surf, 0)
+                nb_start = tl.load(surf_nb_start_ptr + ls_safe, mask=try_nb, other=0)
+                nb_count = tl.load(surf_nb_count_ptr + ls_safe, mask=try_nb, other=0)
+                ni = tl.zeros(rx.shape, dtype=tl.int32)
+                nb_m = try_nb & (found_c < 0) & (ni < nb_count)
+                while tl.sum(nb_m.to(tl.int32), axis=0) > 0:
+                    cand_u = tl.load(surf_nb_univs_ptr + nb_start + ni, mask=nb_m, other=-1)
+                    cand_c = tl.load(surf_nb_cells_ptr + nb_start + ni, mask=nb_m, other=0)
+                    eval_m = nb_m & (cand_u == curr_u)
+                    in_c = _cell_contains_rpn(
+                        cand_c, eval_m,
+                        loc_rx, loc_ry, loc_rz, ux, uy, uz,
+                        last_surf,
+                        cell_rpn_start_ptr, cell_rpn_count_ptr, rpn_tokens_ptr,
+                        surf_type_ptr, surf_c0_ptr, surf_c1_ptr, surf_c2_ptr, surf_c3_ptr,
+                        SENSE_TOL,
+                        HAS_XPLANE, HAS_YPLANE, HAS_ZPLANE, HAS_PLANE,
+                        HAS_XCYL, HAS_YCYL, HAS_ZCYL, HAS_SPHERE,
+                    )
+                    found_c = tl.where(in_c, cand_c, found_c)
+                    ni = ni + 1
+                    nb_m = try_nb & (found_c < 0) & (ni < nb_count)
+
         ci = tl.zeros(rx.shape, dtype=tl.int32)
         search_m = still_desc & (found_c < 0) & (ci < u_count)
         while tl.sum(search_m.to(tl.int32), axis=0) > 0:
@@ -1037,7 +1065,7 @@ def _score_tallies_step(
                                     dda_iter += 1
                                     dda_act = (
                                         dda_act
-                                        & (dda_iter < 256)
+                                        & (dda_iter < (mnx + mny + mnz + 4))
                                         & (t_cur < t_exit - COINC_TOL)
                                         & (ix >= 0) & (ix < mnx)
                                         & (iy >= 0) & (iy < mny)
@@ -1096,6 +1124,7 @@ def _transport_step(
     lat_llx_ptr, lat_lly_ptr, lat_llz_ptr,
     lat_px_ptr, lat_py_ptr, lat_pz_ptr,
     lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
+    surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
     # MGXS tables
     xs_total_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr, xs_scatt_ptr,
     xs_wmult_ptr, xs_scatt_cdf_ptr, xs_chi_cdf_ptr,
@@ -1141,6 +1170,7 @@ def _transport_step(
     HAS_QUAD: tl.constexpr,
     HAS_LATTICE: tl.constexpr,
     HAS_TRANSLATION: tl.constexpr,
+    HAS_NEIGHBOR_LIST: tl.constexpr,
     HAS_WHITE_BC: tl.constexpr,
     INF_DIST: tl.constexpr,
     COINC_TOL: tl.constexpr,
@@ -1175,10 +1205,11 @@ def _transport_step(
         lat_llx_ptr, lat_lly_ptr, lat_llz_ptr,
         lat_px_ptr, lat_py_ptr, lat_pz_ptr,
         lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
+        surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
         MAX_LEVELS, INF_DIST, COINC_TOL, SENSE_TOL, REL_TOL,
         HAS_XPLANE, HAS_YPLANE, HAS_ZPLANE, HAS_PLANE,
         HAS_XCYL, HAS_YCYL, HAS_ZCYL, HAS_SPHERE, HAS_QUAD,
-        HAS_LATTICE, HAS_TRANSLATION,
+        HAS_LATTICE, HAS_TRANSLATION, HAS_NEIGHBOR_LIST,
     )
 
     lost_now = alive & (~found)
@@ -1218,7 +1249,7 @@ def _transport_step(
 
     if SCORE_TALLIES:
         _score_tallies_step(
-            has_mat, pid,
+            alive, pid,
             rx, ry, rz, ux, uy, uz,
             inv_ux, inv_uy, inv_uz,
             d_step, wgt64,
@@ -1576,6 +1607,7 @@ def find_cell_batch_kernel(
     lat_llx_ptr, lat_lly_ptr, lat_llz_ptr,
     lat_px_ptr, lat_py_ptr, lat_pz_ptr,
     lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
+    surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
     MAX_LEVELS: tl.constexpr,
     BLOCK: tl.constexpr,
     USE_FP64: tl.constexpr,
@@ -1590,6 +1622,7 @@ def find_cell_batch_kernel(
     HAS_QUAD: tl.constexpr,
     HAS_LATTICE: tl.constexpr,
     HAS_TRANSLATION: tl.constexpr,
+    HAS_NEIGHBOR_LIST: tl.constexpr,
 ):
     """Locate cell and material for a batch of 3D points (for geometry verification)."""
     pid = tl.program_id(0)
@@ -1628,10 +1661,11 @@ def find_cell_batch_kernel(
         lat_llx_ptr, lat_lly_ptr, lat_llz_ptr,
         lat_px_ptr, lat_py_ptr, lat_pz_ptr,
         lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
+        surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
         MAX_LEVELS, INF_DIST, COINC_TOL, SENSE_TOL, REL_TOL,
         HAS_XPLANE, HAS_YPLANE, HAS_ZPLANE, HAS_PLANE,
         HAS_XCYL, HAS_YCYL, HAS_ZCYL, HAS_SPHERE, HAS_QUAD,
-        HAS_LATTICE, HAS_TRANSLATION,
+        HAS_LATTICE, HAS_TRANSLATION, HAS_NEIGHBOR_LIST,
     )
     tl.store(out_cell_ptr + offs, lowest_cell, mask=mask)
     tl.store(out_mat_ptr + offs, mat_idx, mask=mask)
@@ -1641,7 +1675,8 @@ def find_cell_batch_kernel(
 @triton.jit(
     do_not_specialize=[
         "n_particles", "bx0", "by0", "bz0", "bx1", "by1", "bz1",
-        "only_fissionable", "root_universe_idx",
+        "only_fissionable", "has_domain_mask", "use_src_energy_cdf",
+        "root_universe_idx",
     ]
 )
 def init_box_source_kernel(
@@ -1649,6 +1684,8 @@ def init_box_source_kernel(
     n_particles,
     bx0, by0, bz0, bx1, by1, bz1,
     only_fissionable,
+    has_domain_mask, domain_cell_mask_ptr,
+    use_src_energy_cdf, src_energy_cdf_ptr,
     root_universe_idx,
     surf_type_ptr, surf_bc_ptr, surf_albedo_ptr,
     surf_c0_ptr, surf_c1_ptr, surf_c2_ptr, surf_c3_ptr,
@@ -1661,6 +1698,7 @@ def init_box_source_kernel(
     lat_llx_ptr, lat_lly_ptr, lat_llz_ptr,
     lat_px_ptr, lat_py_ptr, lat_pz_ptr,
     lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
+    surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
     xs_fissionable_ptr, xs_chi_cdf_ptr,
     N_GROUPS: tl.constexpr,
     MAX_LEVELS: tl.constexpr,
@@ -1677,8 +1715,9 @@ def init_box_source_kernel(
     HAS_QUAD: tl.constexpr,
     HAS_LATTICE: tl.constexpr,
     HAS_TRANSLATION: tl.constexpr,
+    HAS_NEIGHBOR_LIST: tl.constexpr,
 ):
-    """Sample initial uniform Box source (with optional fissionable constraint) on GPU."""
+    """Sample initial uniform Box/Point source (with optional fissionable/domain constraints & energy CDF)."""
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_particles
@@ -1705,7 +1744,7 @@ def init_box_source_kernel(
     dummy_iuz = tl.full([BLOCK], INF_DIST, F_DTYPE)
 
     tries = 0
-    while (tl.sum(need.to(tl.int32), axis=0) > 0) & (tries < 256):
+    while (tl.sum(need.to(tl.int32), axis=0) > 0) & (tries < 1024):
         rng, u1 = _pcg64_next(rng, USE_FP64)
         rng, u2 = _pcg64_next(rng, USE_FP64)
         rng, u3 = _pcg64_next(rng, USE_FP64)
@@ -1713,7 +1752,7 @@ def init_box_source_kernel(
         cy = by0 + u2 * (by1 - by0)
         cz = bz0 + u3 * (bz1 - bz0)
 
-        found, midx, _, _, _, _, _, _, _, _, _, _ = _locate_and_distance(
+        found, midx, lcell, _, _, _, _, _, _, _, _, _ = _locate_and_distance(
             cx, cy, cz, dummy_ux, dummy_uy, dummy_uz,
             dummy_iux, dummy_iuy, dummy_iuz,
             need, last_surf, root_universe_idx,
@@ -1728,10 +1767,11 @@ def init_box_source_kernel(
             lat_llx_ptr, lat_lly_ptr, lat_llz_ptr,
             lat_px_ptr, lat_py_ptr, lat_pz_ptr,
             lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
+            surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
             MAX_LEVELS, INF_DIST, COINC_TOL, SENSE_TOL, REL_TOL,
             HAS_XPLANE, HAS_YPLANE, HAS_ZPLANE, HAS_PLANE,
             HAS_XCYL, HAS_YCYL, HAS_ZCYL, HAS_SPHERE, HAS_QUAD,
-            HAS_LATTICE, HAS_TRANSLATION,
+            HAS_LATTICE, HAS_TRANSLATION, HAS_NEIGHBOR_LIST,
         )
 
         if only_fissionable != 0:
@@ -1739,6 +1779,14 @@ def init_box_source_kernel(
             accept = need & found & (midx >= 0) & is_fiss
         else:
             accept = need & found
+
+        if has_domain_mask != 0:
+            in_dom = tl.load(
+                domain_cell_mask_ptr + tl.maximum(lcell, 0),
+                mask=need & found & (lcell >= 0),
+                other=0,
+            ) != 0
+            accept = accept & in_dom
 
         rx = tl.where(accept, cx, rx)
         ry = tl.where(accept, cy, ry)
@@ -1753,7 +1801,14 @@ def init_box_source_kernel(
 
     rng, xi_g = _pcg64_next(rng, USE_FP64)
     g_out = tl.zeros([BLOCK], dtype=tl.int32)
-    if only_fissionable != 0:
+    if use_src_energy_cdf != 0:
+        g_found = tl.zeros([BLOCK], dtype=tl.int1)
+        for gg in tl.static_range(N_GROUPS):
+            cdf_v = tl.load(src_energy_cdf_ptr + gg)
+            hit = (~g_found) & (xi_g.to(tl.float64) <= cdf_v)
+            g_out = tl.where(hit, gg, g_out)
+            g_found = g_found | hit
+    elif only_fissionable != 0:
         g_found = tl.zeros([BLOCK], dtype=tl.int1)
         for gg in tl.static_range(N_GROUPS):
             cdf_v = tl.load(
@@ -1806,6 +1861,7 @@ def transport_chunk_kernel(
     lat_llx_ptr, lat_lly_ptr, lat_llz_ptr,
     lat_px_ptr, lat_py_ptr, lat_pz_ptr,
     lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
+    surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
     xs_total_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr, xs_scatt_ptr,
     xs_wmult_ptr, xs_scatt_cdf_ptr, xs_chi_cdf_ptr,
     xs_inv_total_ptr, xs_inv_total64_ptr, xs_kcol_ratio_ptr, xs_kabs_ratio_ptr, xs_abs_prob_ptr,
@@ -1849,6 +1905,7 @@ def transport_chunk_kernel(
     HAS_QUAD: tl.constexpr,
     HAS_LATTICE: tl.constexpr,
     HAS_TRANSLATION: tl.constexpr,
+    HAS_NEIGHBOR_LIST: tl.constexpr,
     HAS_WHITE_BC: tl.constexpr,
 ):
     """Chunked event-based multi-group transport kernel (register-resident across steps)."""
@@ -1913,6 +1970,7 @@ def transport_chunk_kernel(
             lat_llx_ptr, lat_lly_ptr, lat_llz_ptr,
             lat_px_ptr, lat_py_ptr, lat_pz_ptr,
             lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
+            surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
             xs_total_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr, xs_scatt_ptr,
             xs_wmult_ptr, xs_scatt_cdf_ptr, xs_chi_cdf_ptr,
             xs_inv_total_ptr, xs_inv_total64_ptr, xs_kcol_ratio_ptr, xs_kabs_ratio_ptr, xs_abs_prob_ptr,
@@ -1936,7 +1994,7 @@ def transport_chunk_kernel(
             HAS_COLL_TALLY, SURVIVAL_BIASING,
             HAS_XPLANE, HAS_YPLANE, HAS_ZPLANE, HAS_PLANE,
             HAS_XCYL, HAS_YCYL, HAS_ZCYL, HAS_SPHERE, HAS_QUAD,
-            HAS_LATTICE, HAS_TRANSLATION, HAS_WHITE_BC,
+            HAS_LATTICE, HAS_TRANSLATION, HAS_NEIGHBOR_LIST, HAS_WHITE_BC,
             INF_DIST, COINC_TOL, SENSE_TOL, REL_TOL, REFL_BUMP,
         )
         step += 1
@@ -2003,6 +2061,7 @@ def transport_persistent_kernel(
     lat_llx_ptr, lat_lly_ptr, lat_llz_ptr,
     lat_px_ptr, lat_py_ptr, lat_pz_ptr,
     lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
+    surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
     # MGXS tables
     xs_total_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr, xs_scatt_ptr,
     xs_wmult_ptr, xs_scatt_cdf_ptr, xs_chi_cdf_ptr,
@@ -2049,6 +2108,7 @@ def transport_persistent_kernel(
     HAS_QUAD: tl.constexpr,
     HAS_LATTICE: tl.constexpr,
     HAS_TRANSLATION: tl.constexpr,
+    HAS_NEIGHBOR_LIST: tl.constexpr,
     HAS_WHITE_BC: tl.constexpr,
 ):
     """Persistent single-launch work-stealing transport kernel.
@@ -2121,6 +2181,7 @@ def transport_persistent_kernel(
             lat_llx_ptr, lat_lly_ptr, lat_llz_ptr,
             lat_px_ptr, lat_py_ptr, lat_pz_ptr,
             lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
+            surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
             xs_total_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr, xs_scatt_ptr,
             xs_wmult_ptr, xs_scatt_cdf_ptr, xs_chi_cdf_ptr,
             xs_inv_total_ptr, xs_inv_total64_ptr, xs_kcol_ratio_ptr, xs_kabs_ratio_ptr, xs_abs_prob_ptr,
@@ -2144,7 +2205,7 @@ def transport_persistent_kernel(
             HAS_COLL_TALLY, SURVIVAL_BIASING,
             HAS_XPLANE, HAS_YPLANE, HAS_ZPLANE, HAS_PLANE,
             HAS_XCYL, HAS_YCYL, HAS_ZCYL, HAS_SPHERE, HAS_QUAD,
-            HAS_LATTICE, HAS_TRANSLATION, HAS_WHITE_BC,
+            HAS_LATTICE, HAS_TRANSLATION, HAS_NEIGHBOR_LIST, HAS_WHITE_BC,
             INF_DIST, COINC_TOL, SENSE_TOL, REL_TOL, REFL_BUMP,
         )
 
