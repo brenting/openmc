@@ -943,8 +943,8 @@ class Model:
             GPU backend (:mod:`openmc.gpu`). Defaults to False.
         gpu_options : dict, optional
             Optional keyword arguments forwarded to :func:`openmc.gpu.run_model`
-            (e.g., ``precision``, ``steps_per_chunk``, ``block_size``,
-            ``sort_active``, ``warmup``, ``device``).
+            (e.g., ``precision``, ``transport_mode``, ``devices``, ``num_gpus``,
+            ``min_free_memory_gb``, ``load_balance``, ``block_size``, ``warmup``).
         **export_kwargs
             Keyword arguments passed to either :meth:`Model.export_to_model_xml`
             or :meth:`Model.export_to_xml`.

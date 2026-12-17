@@ -322,7 +322,9 @@ def run(particles=None, threads=None, geometry_debug=False,
         Run the simulation using the Python-native GPU backend (:mod:`openmc.gpu`).
         Defaults to False.
     gpu_options : dict, optional
-        Optional keyword arguments forwarded to :func:`openmc.gpu.run_model`.
+        Optional keyword arguments forwarded to :func:`openmc.gpu.run_model`
+        (e.g., ``precision``, ``transport_mode``, ``devices``, ``num_gpus``,
+        ``min_free_memory_gb``, ``load_balance``, ``block_size``, ``warmup``).
 
     Raises
     ------
