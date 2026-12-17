@@ -127,7 +127,25 @@ def run_model(
     energy_mode = model.settings.energy_mode or "continuous-energy"
     if energy_mode == "continuous-energy":
         from .ce_engine import CEGPUSimulation
+        from .ce_multi_gpu import DistributedCEGPUSimulation, MultiCEGPUSimulation
         from .multi_gpu import resolve_devices as _resolve_devs
+
+        use_dist = (
+            bool(distributed)
+            if distributed is not None
+            else (int(os.environ.get("WORLD_SIZE", "1")) > 1)
+        )
+        if use_dist:
+            sim = DistributedCEGPUSimulation(
+                model=model,
+                particles=particles,
+                cwd=cwd,
+                transport_mode=transport_mode,
+                block_size=block_size,
+                blocks_per_sm=blocks_per_sm,
+                sort_active=sort_active,
+            )
+            return sim.run(output=output, warmup=warmup)
 
         if devices is not None or num_gpus is not None or min_free_memory_gb is not None:
             resolved = _resolve_devs(
@@ -135,6 +153,19 @@ def run_model(
                 num_gpus=num_gpus,
                 min_free_memory_gb=min_free_memory_gb,
             )
+            if len(resolved) > 1:
+                sim = MultiCEGPUSimulation(
+                    model=model,
+                    devices=resolved,
+                    particles=particles,
+                    cwd=cwd,
+                    transport_mode=transport_mode,
+                    block_size=block_size,
+                    blocks_per_sm=blocks_per_sm,
+                    sort_active=sort_active,
+                    load_balance=load_balance,
+                )
+                return sim.run(output=output, warmup=warmup)
             target_device = resolved[0]
         else:
             target_device = device
@@ -143,7 +174,10 @@ def run_model(
             model=model,
             particles=particles,
             cwd=cwd,
+            transport_mode=transport_mode,
             block_size=block_size,
+            blocks_per_sm=blocks_per_sm,
+            sort_active=sort_active,
             device=target_device,
         )
         return sim.run(output=output, warmup=warmup)

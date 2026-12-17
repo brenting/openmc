@@ -22,7 +22,9 @@ from .ce_kernels import (
     ce_advance_kernel,
     ce_collision_kernel,
     ce_comb_fission_bank_kernel,
+    ce_comb_slice_kernel,
     ce_init_source_kernel,
+    ce_transport_persistent_kernel,
 )
 from .ce_xs_ir import CompiledCEXS, compile_ce_xs
 from .engine import compute_combined_keff
@@ -208,25 +210,40 @@ class CEGPUSimulation:
         *,
         particles: int | None = None,
         cwd: str | Path = ".",
+        transport_mode: str = "persistent",
         block_size: int = 128,
+        blocks_per_sm: int = 4,
         max_surf_steps: int = 16,
+        sort_active: bool = False,
         device: str | torch.device = "cuda",
         pid_offset: int = 0,
+        source_capacity: int | None = None,
     ):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA GPU is not available; cannot run OpenMC GPU backend.")
 
+        mode = str(transport_mode).lower().strip()
+        if mode == "chunked":
+            mode = "event"
+        if mode not in ("persistent", "event"):
+            raise ValueError(f"Unsupported CE transport_mode '{transport_mode}' (expected 'persistent' or 'event').")
+
         self.model = model
         self.cwd = Path(cwd)
         self.cwd.mkdir(parents=True, exist_ok=True)
+        self.transport_mode = mode
         self.block_size = int(block_size)
+        self.blocks_per_sm = max(1, int(blocks_per_sm))
         self.max_surf_steps = int(max_surf_steps)
+        self.sort_active = bool(sort_active)
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device(f"cuda:{torch.cuda.current_device()}")
+        self.num_sms = int(torch.cuda.get_device_properties(self.device).multi_processor_count)
         self.pid_offset = int(pid_offset)
 
         self.n_particles = int(particles if particles is not None else model.settings.particles)
+        self.source_capacity = max(self.n_particles, int(source_capacity)) if source_capacity is not None else self.n_particles
         self.n_batches = int(model.settings.batches)
         self.run_mode = model.settings.run_mode or "eigenvalue"
         self.is_eigenvalue = self.run_mode == "eigenvalue"
@@ -283,6 +300,10 @@ class CEGPUSimulation:
         self.p_cell = torch.empty(cap, dtype=torch.int32, device=dev)
         self.p_mat = torch.empty(cap, dtype=torch.int32, device=dev)
         self.p_univ = torch.empty(cap, dtype=torch.int32, device=dev)
+        self.p_sig_t = torch.empty(cap, dtype=torch.float64, device=dev)
+        self.p_sig_abs = torch.empty(cap, dtype=torch.float64, device=dev)
+        self.p_sig_fiss = torch.empty(cap, dtype=torch.float64, device=dev)
+        self.p_sig_nuf = torch.empty(cap, dtype=torch.float64, device=dev)
 
     def _alloc_sec_bank(self, cap: int) -> None:
         dev = self.device
@@ -301,7 +322,7 @@ class CEGPUSimulation:
 
     def _alloc_buffers(self) -> None:
         dev = self.device
-        N = self.n_particles
+        N = self.source_capacity
 
         # Source bank tensors
         self.src_rx = torch.empty(N, dtype=torch.float64, device=dev)
@@ -313,6 +334,8 @@ class CEGPUSimulation:
         self.src_E = torch.empty(N, dtype=torch.float64, device=dev)
         self.src_wgt = torch.empty(N, dtype=torch.float64, device=dev)
         self.src_rng = torch.empty(N, dtype=torch.uint64, device=dev)
+        self.src_last_surf = torch.full((N,), -1, dtype=torch.int32, device=dev)
+        self.work_counter = torch.zeros(1, dtype=torch.int32, device=dev)
 
         self._alloc_particle_pool(max(N, 1024))
         self._alloc_sec_bank(max(8 * N, 262144))
@@ -344,13 +367,21 @@ class CEGPUSimulation:
         self.gt_batch = torch.zeros(4, dtype=torch.float64, device=dev)
         self.lost_count = torch.zeros(1, dtype=torch.int32, device=dev)
 
-    def _init_source(self, gen_id: int) -> None:
+    def init_source(
+        self,
+        *,
+        n_particles: int | None = None,
+        pid_offset: int | None = None,
+        gen_id: int = 0,
+    ) -> None:
         g = self.geom_ir
         xs = self.xs_ir
         sp = self.src_spec
-        grid = (triton.cdiv(self.n_particles, self.block_size),)
+        n_p = self.n_particles if n_particles is None else int(n_particles)
+        p_off = self.pid_offset if pid_offset is None else int(pid_offset)
+        grid = (triton.cdiv(n_p, self.block_size),)
         ce_init_source_kernel[grid](
-            self.n_particles, self.pid_offset, self.seed, gen_id,
+            n_p, p_off, self.seed, gen_id,
             sp["ll"][0], sp["ll"][1], sp["ll"][2],
             sp["ur"][0], sp["ur"][1], sp["ur"][2],
             sp["only_fissionable"], self.has_domain_mask, self.domain_mask,
@@ -394,11 +425,19 @@ class CEGPUSimulation:
             HAS_NEIGHBOR_LIST=g.has_neighbor_list,
         )
 
+    def _init_source(self, gen_id: int) -> None:
+        self.init_source(n_particles=self.n_particles, pid_offset=self.pid_offset, gen_id=gen_id)
+
     def _compact_active(self, n_cur: int) -> int:
         """Compact active particles (STATE_ACTIVE) to front of particle pool."""
         idx = torch.nonzero(self.p_state[:n_cur] == int(STATE_ACTIVE), as_tuple=False).squeeze(-1)
         n_new = int(idx.numel())
-        if n_new == 0 or n_new == n_cur:
+        if n_new == 0:
+            return 0
+        if self.sort_active and n_new > self.block_size:
+            order = torch.argsort(self.p_E[idx])
+            idx = idx[order]
+        elif n_new == n_cur:
             return n_new
         self.p_rx[:n_new] = self.p_rx[idx]
         self.p_ry[:n_new] = self.p_ry[idx]
@@ -415,8 +454,177 @@ class CEGPUSimulation:
         self.p_state[:n_new] = int(STATE_ACTIVE)
         return n_new
 
+    def _transport_wave_persistent(
+        self,
+        wave_rx: torch.Tensor,
+        wave_ry: torch.Tensor,
+        wave_rz: torch.Tensor,
+        wave_ux: torch.Tensor,
+        wave_uy: torch.Tensor,
+        wave_uz: torch.Tensor,
+        wave_E: torch.Tensor,
+        wave_wgt: torch.Tensor,
+        wave_rng: torch.Tensor,
+        wave_last_surf: torch.Tensor,
+        n_cur: int,
+        k_eff: float,
+        score_tallies: bool,
+    ) -> None:
+        """Transport n_cur particles in a single persistent work-stealing kernel launch."""
+        if n_cur <= 0:
+            return
+        g = self.geom_ir
+        xs = self.xs_ir
+        t = self.tallies_ir
+        ww = self.ww_ir
+        ww_active_i = 1 if ww.is_active else 0
+
+        self.work_counter.zero_()
+        n_blocks = min(triton.cdiv(n_cur, self.block_size), self.num_sms * self.blocks_per_sm)
+        refill_thresh = max(1, self.block_size // 2)
+
+        ce_transport_persistent_kernel[(n_blocks,)](
+            self.work_counter, n_cur,
+            wave_rx, wave_ry, wave_rz,
+            wave_ux, wave_uy, wave_uz,
+            wave_E, wave_wgt, wave_rng, wave_last_surf,
+            g.root_universe_idx, g.n_cells, xs.n_materials, g.n_universes,
+            g.surf_type, g.surf_bc, g.surf_albedo,
+            g.surf_c0, g.surf_c1, g.surf_c2, g.surf_c3,
+            g.cell_fill_type, g.cell_fill_idx,
+            g.cell_rpn_start, g.cell_rpn_count, g.rpn_tokens,
+            g.cell_surf_start, g.cell_surf_count, g.cell_surfs,
+            g.cell_trans_x, g.cell_trans_y, g.cell_trans_z,
+            g.univ_cell_start, g.univ_cell_count, g.univ_cells,
+            g.lat_nx, g.lat_ny, g.lat_nz, g.lat_is_3d,
+            g.lat_llx, g.lat_lly, g.lat_llz,
+            g.lat_px, g.lat_py, g.lat_pz,
+            g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
+            g.surf_nb_start, g.surf_nb_count, g.surf_nb_cells, g.surf_nb_univs,
+            xs.mat_has_macro, xs.mat_e_start, xs.mat_e_count,
+            xs.mat_log_e_min, xs.mat_inv_dlog_e, xs.mat_hash_table,
+            xs.mat_urr_emin, xs.mat_urr_emax,
+            xs.mat_e_grid, xs.mat_xs_total, xs.mat_xs_absorption, xs.mat_xs_fission, xs.mat_xs_nu_fission,
+            xs.mat_nuc_start, xs.mat_nuc_count, xs.mat_kT,
+            xs.mat_nuc_idx, xs.mat_nuc_density, xs.mat_nuc_sab_idx, xs.mat_nuc_sab_frac,
+            xs.nuc_awr, xs.nuc_kT, xs.nuc_fissionable,
+            xs.nuc_e_start, xs.nuc_e_count,
+            xs.nuc_log_e_min, xs.nuc_inv_dlog_e, xs.nuc_hash_table,
+            xs.nuc_elastic_angle, xs.nuc_rx_start, xs.nuc_rx_count,
+            xs.nuc_fiss_rx_start, xs.nuc_fiss_rx_count,
+            xs.e_grid, xs.xs_total, xs.xs_elastic, xs.xs_absorption, xs.xs_fission, xs.xs_nu_fission,
+            xs.rx_cm, xs.rx_thresh_idx, xs.rx_xs_start, xs.rx_xs_count,
+            xs.rx_prod_start, xs.rx_prod_count, xs.rx_xs_data,
+            xs.prod_yield_func, xs.prod_yield_const, xs.prod_dist_start, xs.prod_dist_count,
+            xs.pdist_app_func, xs.pdist_type, xs.pdist_idx, xs.pdist_edist_idx,
+            xs.func_type, xs.func_interp, xs.func_start, xs.func_count, xs.func_x, xs.func_y,
+            xs.ang_e_start, xs.ang_e_count, xs.ang_e,
+            xs.ang_tab_start, xs.ang_tab_count, xs.ang_tab_interp,
+            xs.ang_mu_x, xs.ang_mu_p, xs.ang_mu_c,
+            xs.edist_type, xs.edist_p0, xs.edist_p1, xs.edist_f0, xs.edist_f1, xs.edist_ct_idx,
+            xs.ct_e_start, xs.ct_e_count, xs.ct_hist_e, xs.ct_e,
+            xs.ct_tab_start, xs.ct_tab_count, xs.ct_tab_interp, xs.ct_tab_ndisc,
+            xs.ct_eout, xs.ct_p, xs.ct_c,
+            xs.km_e_start, xs.km_e_count, xs.km_hist_e, xs.km_e,
+            xs.km_tab_start, xs.km_tab_count, xs.km_tab_interp, xs.km_tab_ndisc,
+            xs.km_eout, xs.km_p, xs.km_c, xs.km_r, xs.km_a,
+            xs.corr_e_start, xs.corr_e_count, xs.corr_hist_e, xs.corr_e,
+            xs.corr_tab_start, xs.corr_tab_count, xs.corr_tab_interp, xs.corr_tab_ndisc,
+            xs.corr_eout, xs.corr_p, xs.corr_c,
+            xs.corr_mu_start, xs.corr_mu_count, xs.corr_mu_interp,
+            xs.corr_mu_x, xs.corr_mu_p, xs.corr_mu_c,
+            xs.nbody_n, xs.nbody_mass_ratio, xs.nbody_A, xs.nbody_Q,
+            xs.sab_e_max, xs.sab_e_start, xs.sab_e_count, xs.sab_n_eout, xs.sab_n_mu,
+            xs.sab_skewed, xs.sab_eout_offset, xs.sab_mu_offset,
+            xs.sab_e_in, xs.sab_xs, xs.sab_e_out, xs.sab_mu_out,
+            xs.nuc_urr_idx,
+            xs.urr_e_start, xs.urr_e_count, xs.urr_n_cdf, xs.urr_interp, xs.urr_mult_smooth,
+            xs.urr_e_min, xs.urr_e_max, xs.urr_tab_offset,
+            xs.urr_inel_thresh, xs.urr_inel_start, xs.urr_inel_count,
+            xs.urr_energy, xs.urr_cdf, xs.urr_el, xs.urr_fiss, xs.urr_ng, xs.urr_inel_xs,
+            float(k_eff), self.gt_batch, self.lost_count, self.max_particle_events,
+            self.fb_rx, self.fb_ry, self.fb_rz,
+            self.fb_ux, self.fb_uy, self.fb_uz,
+            self.fb_E, self.fb_wgt, self.fb_count, self.fb_cap,
+            t.n_tallies,
+            t.tally_est, t.tally_buf_offset, t.tally_n_vals, t.tally_stripes,
+            t.tally_n_scores, t.tally_score_start, t.tally_score_codes,
+            t.tally_mesh_idx, t.tally_mesh_stride, t.tally_mesh_type,
+            t.tally_ce_e_idx, t.tally_energy_stride, t.tally_efunc_idx,
+            t.tally_pfilt_bin, t.tally_pfilt_stride,
+            t.tally_cell_idx, t.tally_cell_stride,
+            t.tally_mat_idx, t.tally_mat_stride,
+            t.tally_univ_idx, t.tally_univ_stride,
+            t.ce_efilt_start, t.ce_efilt_count, t.ce_efilt_edges,
+            t.efunc_start, t.efunc_count, t.efunc_interp, t.efunc_e, t.efunc_y,
+            t.cell_lut, t.mat_lut, t.univ_lut,
+            t.mesh_nx, t.mesh_ny, t.mesh_nz,
+            t.mesh_llx, t.mesh_lly, t.mesh_llz,
+            t.mesh_urx, t.mesh_ury, t.mesh_urz,
+            t.mesh_wx, t.mesh_wy, t.mesh_wz,
+            t.mesh_inv_wx, t.mesh_inv_wy, t.mesh_inv_wz, t.mesh_z_unbounded,
+            t.cyl_nr, t.cyl_nphi, t.cyl_nz,
+            t.cyl_ox, t.cyl_oy, t.cyl_oz,
+            t.cyl_r_start, t.cyl_phi_start, t.cyl_z_start,
+            t.cyl_r_grid, t.cyl_phi_grid, t.cyl_z_grid,
+            t.batch_buf,
+            ww_active_i,
+            ww.n_mesh, ww.n_ebins,
+            ww.reg_nx, ww.reg_ny, ww.reg_nz,
+            ww.reg_llx, ww.reg_lly, ww.reg_llz,
+            ww.reg_inv_wx, ww.reg_inv_wy, ww.reg_inv_wz,
+            ww.cyl_nr, ww.cyl_nphi, ww.cyl_nz,
+            ww.cyl_ox, ww.cyl_oy, ww.cyl_oz,
+            ww.cyl_r_grid, ww.cyl_phi_grid, ww.cyl_z_grid,
+            ww.e_bounds, ww.lower_bounds, ww.upper_bounds,
+            ww.survival_ratio, ww.max_split, ww.weight_cutoff,
+            self.sec_rx, self.sec_ry, self.sec_rz,
+            self.sec_ux, self.sec_uy, self.sec_uz,
+            self.sec_E, self.sec_wgt, self.sec_rng, self.sec_last_surf,
+            self.sec_count, self.sec_cap,
+            self.wgt_cutoff, self.wgt_survive,
+            BLOCK_SIZE=self.block_size,
+            REFILL_THRESH=refill_thresh,
+            MAX_LEVELS=g.max_coord_levels,
+            INF_DIST=1.0e30,
+            SENSE_TOL=1.0e-12,
+            COINC_TOL=1.0e-10,
+            REL_TOL=1.0e-12,
+            IS_EIGENVALUE=self.is_eigenvalue,
+            CREATE_FISSION_FIXED=(not self.is_eigenvalue) and self.create_fission_fixed,
+            SURVIVAL_BIASING=self.survival_biasing,
+            SCORE_TALLIES=(score_tallies and t.has_any_tally),
+            SCORE_COLLISION_TALLIES=(score_tallies and t.has_collision_tally),
+            HAS_REG_MESH=t.has_mesh_tally,
+            HAS_CYL_MESH=t.has_cyl_mesh_tally,
+            HAS_EFUNC=t.has_efunc_filter,
+            HAS_MAT_MACRO=xs.has_mat_macro,
+            HAS_SAB=xs.has_sab,
+            HAS_URR=xs.has_urr,
+            HAS_FISSION=xs.has_fission,
+            HAS_KM=xs.has_km,
+            HAS_CORR=xs.has_corr,
+            HAS_NBODY=xs.has_nbody,
+            HAS_WW=ww.has_ww,
+            WW_MESH_TYPE=ww.mesh_type,
+            WW_REG_ZUNB=ww.reg_z_unbounded,
+            HAS_XPLANE=g.has_xplane,
+            HAS_YPLANE=g.has_yplane,
+            HAS_ZPLANE=g.has_zplane,
+            HAS_PLANE=g.has_plane,
+            HAS_XCYL=g.has_xcyl,
+            HAS_YCYL=g.has_ycyl,
+            HAS_ZCYL=g.has_zcyl,
+            HAS_SPHERE=g.has_sphere,
+            HAS_QUAD=g.has_quad,
+            HAS_WHITE_BC=g.has_white_bc,
+            HAS_LATTICE=g.has_lattice,
+            HAS_TRANSLATION=g.has_translation,
+            HAS_NEIGHBOR_LIST=g.has_neighbor_list,
+        )
+
     def _transport_wave(self, n_cur: int, k_eff: float, score_tallies: bool) -> None:
-        """Transport all n_cur particles in the current wave until none remain active."""
+        """Transport all n_cur particles in the current wave (event-based mode)."""
         g = self.geom_ir
         xs = self.xs_ir
         t = self.tallies_ir
@@ -432,6 +640,7 @@ class CEGPUSimulation:
                 self.p_E, self.p_wgt, self.p_rng, self.p_urr_seed,
                 self.p_last_surf, self.p_events,
                 self.p_state, self.p_cell, self.p_mat, self.p_univ,
+                self.p_sig_t, self.p_sig_abs, self.p_sig_fiss, self.p_sig_nuf,
                 g.root_universe_idx, g.n_cells, xs.n_materials, g.n_universes,
                 g.surf_type, g.surf_bc, g.surf_albedo,
                 g.surf_c0, g.surf_c1, g.surf_c2, g.surf_c3,
@@ -445,6 +654,10 @@ class CEGPUSimulation:
                 g.lat_px, g.lat_py, g.lat_pz,
                 g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
                 g.surf_nb_start, g.surf_nb_count, g.surf_nb_cells, g.surf_nb_univs,
+                xs.mat_has_macro, xs.mat_e_start, xs.mat_e_count,
+                xs.mat_log_e_min, xs.mat_inv_dlog_e, xs.mat_hash_table,
+                xs.mat_urr_emin, xs.mat_urr_emax,
+                xs.mat_e_grid, xs.mat_xs_total, xs.mat_xs_absorption, xs.mat_xs_fission, xs.mat_xs_nu_fission,
                 xs.mat_nuc_start, xs.mat_nuc_count,
                 xs.mat_nuc_idx, xs.mat_nuc_density, xs.mat_nuc_sab_idx, xs.mat_nuc_sab_frac,
                 xs.nuc_e_start, xs.nuc_e_count,
@@ -505,6 +718,7 @@ class CEGPUSimulation:
                 HAS_REG_MESH=t.has_mesh_tally,
                 HAS_CYL_MESH=t.has_cyl_mesh_tally,
                 HAS_EFUNC=t.has_efunc_filter,
+                HAS_MAT_MACRO=xs.has_mat_macro,
                 HAS_SAB=xs.has_sab,
                 HAS_URR=xs.has_urr,
                 HAS_WW=ww.has_ww,
@@ -536,6 +750,7 @@ class CEGPUSimulation:
                     self.p_ux, self.p_uy, self.p_uz,
                     self.p_E, self.p_wgt, self.p_rng, self.p_urr_seed,
                     self.p_last_surf, self.p_state, self.p_cell, self.p_mat, self.p_univ,
+                    self.p_sig_t, self.p_sig_abs, self.p_sig_fiss, self.p_sig_nuf,
                     xs.mat_nuc_start, xs.mat_nuc_count, xs.mat_kT,
                     xs.mat_nuc_idx, xs.mat_nuc_density, xs.mat_nuc_sab_idx, xs.mat_nuc_sab_frac,
                     xs.nuc_awr, xs.nuc_kT, xs.nuc_fissionable,
@@ -637,37 +852,52 @@ class CEGPUSimulation:
             # Compact active pool
             n_cur = self._compact_active(n_cur)
 
-    def _run_batch(self, gen_id: int, k_eff: float, score_tallies: bool) -> tuple[np.ndarray, int, list[int]]:
-        """Execute one full batch including wave-based secondary bank draining."""
+    def run_batch_async(
+        self,
+        gen_id: int,
+        k_eff: float,
+        score_tallies: bool,
+        *,
+        n_particles: int | None = None,
+    ) -> tuple[int, list[int]]:
+        """Execute one full batch (including secondary waves), leaving gt_batch/tallies on GPU."""
         self.gt_batch.zero_()
         self.fb_count.zero_()
         self.sec_count.zero_()
-        if score_tallies or bool(self.ww_ir.generators):
+        do_tallies = score_tallies or bool(self.ww_ir.generators)
+        if do_tallies:
             self.tallies_ir.reset_batch()
 
-        N = self.n_particles
-        if N > self.p_cap:
-            self._alloc_particle_pool(N)
-        self.p_rx[:N].copy_(self.src_rx[:N])
-        self.p_ry[:N].copy_(self.src_ry[:N])
-        self.p_rz[:N].copy_(self.src_rz[:N])
-        self.p_ux[:N].copy_(self.src_ux[:N])
-        self.p_uy[:N].copy_(self.src_uy[:N])
-        self.p_uz[:N].copy_(self.src_uz[:N])
-        self.p_E[:N].copy_(self.src_E[:N])
-        self.p_wgt[:N].copy_(self.src_wgt[:N])
-        self.p_rng[:N].copy_(self.src_rng[:N])
-        torch.bitwise_xor(
-            self.src_rng.view(torch.int64)[:N],
-            0x5A17D2E493B8F10D,
-            out=self.p_urr_seed.view(torch.int64)[:N],
-        )
-        self.p_last_surf[:N].fill_(-1)
-        self.p_events[:N].zero_()
-        self.p_state[:N].fill_(int(STATE_ACTIVE))
-
-        # Primary wave
-        self._transport_wave(N, k_eff, score_tallies or bool(self.ww_ir.generators))
+        N = self.n_particles if n_particles is None else int(n_particles)
+        if self.transport_mode == "persistent":
+            # Primary wave reads directly from source bank with zero copy
+            self._transport_wave_persistent(
+                self.src_rx, self.src_ry, self.src_rz,
+                self.src_ux, self.src_uy, self.src_uz,
+                self.src_E, self.src_wgt, self.src_rng, self.src_last_surf,
+                N, k_eff, do_tallies,
+            )
+        else:
+            if N > self.p_cap:
+                self._alloc_particle_pool(N)
+            self.p_rx[:N].copy_(self.src_rx[:N])
+            self.p_ry[:N].copy_(self.src_ry[:N])
+            self.p_rz[:N].copy_(self.src_rz[:N])
+            self.p_ux[:N].copy_(self.src_ux[:N])
+            self.p_uy[:N].copy_(self.src_uy[:N])
+            self.p_uz[:N].copy_(self.src_uz[:N])
+            self.p_E[:N].copy_(self.src_E[:N])
+            self.p_wgt[:N].copy_(self.src_wgt[:N])
+            self.p_rng[:N].copy_(self.src_rng[:N])
+            torch.bitwise_xor(
+                self.src_rng.view(torch.int64)[:N],
+                0x5A17D2E493B8F10D,
+                out=self.p_urr_seed.view(torch.int64)[:N],
+            )
+            self.p_last_surf[:N].fill_(-1)
+            self.p_events[:N].zero_()
+            self.p_state[:N].fill_(int(STATE_ACTIVE))
+            self._transport_wave(N, k_eff, do_tallies)
 
         # Drain secondary waves (WW splits + (n,2n) + fixed-source fission)
         wave_sizes: list[int] = []
@@ -690,14 +920,16 @@ class CEGPUSimulation:
             self.p_E[:n_sec].copy_(self.sec_E[:n_sec])
             self.p_wgt[:n_sec].copy_(self.sec_wgt[:n_sec])
             self.p_rng[:n_sec].copy_(self.sec_rng[:n_sec])
-            torch.bitwise_xor(
-                self.sec_rng.view(torch.int64)[:n_sec],
-                0x5A17D2E493B8F10D,
-                out=self.p_urr_seed.view(torch.int64)[:n_sec],
-            )
             self.p_last_surf[:n_sec].copy_(self.sec_last_surf[:n_sec])
-            self.p_events[:n_sec].zero_()
-            self.p_state[:n_sec].fill_(int(STATE_ACTIVE))
+
+            if self.transport_mode != "persistent":
+                torch.bitwise_xor(
+                    self.sec_rng.view(torch.int64)[:n_sec],
+                    0x5A17D2E493B8F10D,
+                    out=self.p_urr_seed.view(torch.int64)[:n_sec],
+                )
+                self.p_events[:n_sec].zero_()
+                self.p_state[:n_sec].fill_(int(STATE_ACTIVE))
 
             # Reset secondary bank for the next wave (grow capacity if approaching half full)
             if n_sec > self.sec_cap // 2:
@@ -705,12 +937,97 @@ class CEGPUSimulation:
             else:
                 self.sec_count.zero_()
 
-            self._transport_wave(n_sec, k_eff, score_tallies or bool(self.ww_ir.generators))
+            if self.transport_mode == "persistent":
+                self._transport_wave_persistent(
+                    self.p_rx, self.p_ry, self.p_rz,
+                    self.p_ux, self.p_uy, self.p_uz,
+                    self.p_E, self.p_wgt, self.p_rng, self.p_last_surf,
+                    n_sec, k_eff, do_tallies,
+                )
+            else:
+                self._transport_wave(n_sec, k_eff, do_tallies)
             n_sec = int(self.sec_count.item())
 
-        gt = self.gt_batch.detach().cpu().numpy() / float(N)
         n_fiss = int(self.fb_count.item()) if self.is_eigenvalue else 0
+        return n_fiss, wave_sizes
+
+    def _run_batch(self, gen_id: int, k_eff: float, score_tallies: bool) -> tuple[np.ndarray, int, list[int]]:
+        """Execute one full batch including wave-based secondary bank draining."""
+        n_fiss, wave_sizes = self.run_batch_async(gen_id, k_eff, score_tallies)
+        gt = self.gt_batch.detach().cpu().numpy() / float(self.n_particles)
         return gt, n_fiss, wave_sizes
+
+    def warmup_kernels(self) -> float:
+        """Warm up Triton JIT kernels before timing."""
+        t0 = time.perf_counter()
+        with torch.cuda.device(self.device):
+            self._init_source(gen_id=999_999)
+            self._run_batch(gen_id=999_999, k_eff=1.0, score_tallies=self.tallies_ir.has_any_tally)
+            self.tallies_ir.reset_batch()
+            self.lost_count.zero_()
+            torch.cuda.synchronize(self.device)
+        return time.perf_counter() - t0
+
+    def comb_slice_from_bank(
+        self,
+        *,
+        n_avail: int,
+        n_dst: int,
+        teeth_offset: float,
+        teeth_distance: float,
+        global_dst_start: int,
+        bank_prefix_start: int,
+        dst_write_offset: int,
+        gen_id: int,
+        dst_buffers: tuple[torch.Tensor, ...] | None = None,
+    ) -> None:
+        """Comb a contiguous slice of global Uniform Combing teeth from this worker's fission bank."""
+        if n_dst <= 0:
+            return
+        if dst_buffers is None:
+            o_rx, o_ry, o_rz = self.src_rx, self.src_ry, self.src_rz
+            o_ux, o_uy, o_uz = self.src_ux, self.src_uy, self.src_uz
+            o_E, o_wgt, o_rng = self.src_E, self.src_wgt, self.src_rng
+        else:
+            o_rx, o_ry, o_rz, o_ux, o_uy, o_uz, o_E, o_wgt, o_rng = dst_buffers
+        grid = (triton.cdiv(n_dst, self.block_size),)
+        ce_comb_slice_kernel[grid](
+            int(n_avail), int(n_dst), float(teeth_offset), float(teeth_distance),
+            int(global_dst_start), int(bank_prefix_start), int(dst_write_offset),
+            int(self.pid_offset), int(self.seed), int(gen_id),
+            self.fb_rx, self.fb_ry, self.fb_rz,
+            self.fb_ux, self.fb_uy, self.fb_uz,
+            self.fb_E,
+            o_rx, o_ry, o_rz,
+            o_ux, o_uy, o_uz,
+            o_E, o_wgt, o_rng,
+            BLOCK_SIZE=self.block_size,
+        )
+
+    def compute_entropy_counts(self, n_particles: int | None = None) -> torch.Tensor | None:
+        """Return GPU int64 histogram of source bank positions on entropy_mesh (or None)."""
+        em = self.model.settings.entropy_mesh
+        if em is None or not isinstance(em, openmc.RegularMesh):
+            return None
+        n_p = self.n_particles if n_particles is None else int(n_particles)
+        ll = em.lower_left
+        ur = em.upper_right
+        dim = em.dimension
+        rx = self.src_rx[:n_p]
+        ry = self.src_ry[:n_p]
+        ix = torch.floor((rx - float(ll[0])) / float(ur[0] - ll[0]) * int(dim[0])).to(torch.int64)
+        iy = torch.floor((ry - float(ll[1])) / float(ur[1] - ll[1]) * int(dim[1])).to(torch.int64)
+        if len(dim) == 3:
+            rz = self.src_rz[:n_p]
+            iz = torch.floor((rz - float(ll[2])) / float(ur[2] - ll[2]) * int(dim[2])).to(torch.int64)
+            mask = (ix >= 0) & (ix < int(dim[0])) & (iy >= 0) & (iy < int(dim[1])) & (iz >= 0) & (iz < int(dim[2]))
+            flat = (iz[mask] * int(dim[1]) + iy[mask]) * int(dim[0]) + ix[mask]
+            nbins = int(dim[0]) * int(dim[1]) * int(dim[2])
+        else:
+            mask = (ix >= 0) & (ix < int(dim[0])) & (iy >= 0) & (iy < int(dim[1]))
+            flat = iy[mask] * int(dim[0]) + ix[mask]
+            nbins = int(dim[0]) * int(dim[1])
+        return torch.bincount(flat, minlength=nbins)
 
     def _comb_fission_bank(self, n_fiss: int, gen_id: int) -> None:
         n_fiss_eff = min(n_fiss, self.fb_cap)
@@ -906,7 +1223,9 @@ class CEGPUSimulation:
                 runtime=runtime,
                 gpu_metadata={
                     "backend": "triton-ce-fp64",
+                    "transport_mode": self.transport_mode,
                     "device": str(self.device),
+                    "num_gpus": 1,
                     "lost_particles": np.int64(n_lost),
                 },
             )

@@ -760,6 +760,21 @@ class CompiledCEXS:
     mat_nuc_sab_idx: torch.Tensor   # int32 [total_mat_nucs] (-1 if no S(a,b))
     mat_nuc_sab_frac: torch.Tensor  # float64 [total_mat_nucs]
 
+    # Material-level unionized macroscopic XS tables (1-lookup fast path)
+    mat_has_macro: torch.Tensor     # int32 [M]
+    mat_e_start: torch.Tensor       # int32 [M]
+    mat_e_count: torch.Tensor       # int32 [M]
+    mat_log_e_min: torch.Tensor     # float64 [M]
+    mat_inv_dlog_e: torch.Tensor    # float64 [M]
+    mat_hash_table: torch.Tensor    # int32 [M * N_HASH]
+    mat_urr_emin: torch.Tensor      # float64 [M]
+    mat_urr_emax: torch.Tensor      # float64 [M]
+    mat_e_grid: torch.Tensor        # float64 [total_mat_E]
+    mat_xs_total: torch.Tensor      # float64 [total_mat_E]
+    mat_xs_absorption: torch.Tensor # float64 [total_mat_E]
+    mat_xs_fission: torch.Tensor    # float64 [total_mat_E]
+    mat_xs_nu_fission: torch.Tensor # float64 [total_mat_E]
+
     # Nuclide metadata & energy grids
     nuc_awr: torch.Tensor           # float64 [N]
     nuc_kT: torch.Tensor            # float64 [N]
@@ -924,6 +939,7 @@ class CompiledCEXS:
     urr_inel_xs: torch.Tensor
 
     # Feature flags for Triton dead-code elimination
+    has_mat_macro: bool = False
     has_sab: bool = False
     has_urr: bool = False
     has_fission: bool = False
@@ -1016,6 +1032,7 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
     nuc_total_nu_func = np.full(max(1, n_nucs), -1, dtype=np.int32)
     nuc_total_nu_const = np.zeros(max(1, n_nucs), dtype=np.float64)
     nuc_urr_idx = np.full(max(1, n_nucs), -1, dtype=np.int32)
+    nuc_xs_proxy = np.ones(max(1, n_nucs), dtype=np.float64)
 
     e_grid_chunks: list[np.ndarray] = []
     xs_tot_chunks: list[np.ndarray] = []
@@ -1213,9 +1230,13 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
             xs_abs_chunks.append(xs_abs)
             xs_fiss_chunks.append(xs_fiss)
             xs_nufiss_chunks.append(xs_nufiss)
+            nuc_xs_proxy[n_idx] = (
+                0.7 * float(np.interp(0.0253, eg, xs_tot))
+                + 0.3 * float(np.interp(1.0e6, eg, xs_tot))
+            )
             e_cursor += n_e
 
-    # Compile material composition CSR tables
+    # Compile material composition CSR tables (sorted by descending macro weight)
     n_mats = len(mat_list)
     mat_nuc_start = np.zeros(max(1, n_mats), dtype=np.int32)
     mat_nuc_count = np.zeros(max(1, n_mats), dtype=np.int32)
@@ -1225,6 +1246,29 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
     mat_nuc_dens_list: list[float] = []
     mat_nuc_sab_idx_list: list[int] = []
     mat_nuc_sab_frac_list: list[float] = []
+
+    # Material-level unionized macroscopic XS tables (1-lookup fast path)
+    mat_has_macro = np.zeros(max(1, n_mats), dtype=np.int32)
+    mat_e_start = np.zeros(max(1, n_mats), dtype=np.int32)
+    mat_e_count = np.ones(max(1, n_mats), dtype=np.int32)
+    mat_log_e_min = np.zeros(max(1, n_mats), dtype=np.float64)
+    mat_inv_dlog_e = np.ones(max(1, n_mats), dtype=np.float64)
+    mat_hash_table = np.zeros((max(1, n_mats), N_HASH), dtype=np.int32)
+    mat_urr_emin = np.full(max(1, n_mats), 1.0e30, dtype=np.float64)
+    mat_urr_emax = np.full(max(1, n_mats), -1.0, dtype=np.float64)
+    mat_e_chunks: list[np.ndarray] = []
+    mat_tot_chunks: list[np.ndarray] = []
+    mat_abs_chunks: list[np.ndarray] = []
+    mat_fiss_chunks: list[np.ndarray] = []
+    mat_nuf_chunks: list[np.ndarray] = []
+    mat_e_cursor = 0
+
+    if device.type == "cuda":
+        free_b, _ = torch.cuda.mem_get_info(device)
+        macro_budget_bytes = max(256 * 1024 * 1024, min(int(free_b * 0.25), 4 * 1024 * 1024 * 1024))
+    else:
+        macro_budget_bytes = 512 * 1024 * 1024
+    macro_used_bytes = 0
 
     for m_idx in range(n_mats):
         mat_nuc_start[m_idx] = len(mat_nuc_idx_list)
@@ -1236,8 +1280,17 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
             for tn in target_nucs:
                 local_sab[tn] = (s_idx, sfrac)
 
+        # Sort nuclides by descending macroscopic weight proxy (dominant scatterers first)
+        sorted_items = sorted(
+            mat_densities[m_idx].items(),
+            key=lambda kv: (-kv[1] * nuc_xs_proxy[nuclide_name_to_idx[kv[0]]], kv[0]),
+        )
+
         fiss_flag = 0
-        for nname, dens in sorted(mat_densities[m_idx].items()):
+        m_items_compiled: list[tuple[int, float, int, float]] = []
+        u_emin = 1.0e30
+        u_emax = -1.0
+        for nname, dens in sorted_items:
             ni = nuclide_name_to_idx[nname]
             mat_nuc_idx_list.append(ni)
             mat_nuc_dens_list.append(dens)
@@ -1246,12 +1299,76 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
                 mat_nuc_sab_idx_list.append(s_idx)
                 mat_nuc_sab_frac_list.append(sfrac)
             else:
+                s_idx, sfrac = -1, 0.0
                 mat_nuc_sab_idx_list.append(-1)
                 mat_nuc_sab_frac_list.append(0.0)
+            m_items_compiled.append((ni, dens, s_idx, sfrac))
             if nuc_fissionable[ni]:
                 fiss_flag = 1
+            ui = int(nuc_urr_idx[ni])
+            if ui >= 0:
+                u_emin = min(u_emin, builder.urr_e_min[ui])
+                u_emax = max(u_emax, builder.urr_e_max[ui])
         mat_nuc_count[m_idx] = len(mat_nuc_idx_list) - mat_nuc_start[m_idx]
         mat_is_fissionable[m_idx] = fiss_flag
+        mat_urr_emin[m_idx] = u_emin
+        mat_urr_emax[m_idx] = u_emax
+
+        # Build material-level unionized macroscopic XS grid if within VRAM budget
+        if m_items_compiled:
+            grid_parts: list[np.ndarray] = []
+            for ni, _, s_idx, _ in m_items_compiled:
+                grid_parts.append(e_grid_chunks[ni])
+                if s_idx >= 0:
+                    se0 = builder.sab_e_start[s_idx]
+                    sec = builder.sab_e_count[s_idx]
+                    s_emax = builder.sab_e_max[s_idx]
+                    s_ein = np.asarray(builder.sab_e_in[se0 : se0 + sec], dtype=np.float64)
+                    grid_parts.append(s_ein[s_ein < s_emax])
+                    grid_parts.append(np.array([np.nextafter(s_emax, 0.0), s_emax], dtype=np.float64))
+            u_grid = np.unique(np.concatenate(grid_parts))
+            est_bytes = int(len(u_grid)) * 5 * 8
+            if len(u_grid) >= 2 and (macro_used_bytes + est_bytes) <= macro_budget_bytes:
+                m_tot = np.zeros(len(u_grid), dtype=np.float64)
+                m_abs = np.zeros(len(u_grid), dtype=np.float64)
+                m_fiss = np.zeros(len(u_grid), dtype=np.float64)
+                m_nuf = np.zeros(len(u_grid), dtype=np.float64)
+                for ni, dens, s_idx, sfrac in m_items_compiled:
+                    ng = e_grid_chunks[ni]
+                    xt = np.interp(u_grid, ng, xs_tot_chunks[ni])
+                    xab = np.interp(u_grid, ng, xs_abs_chunks[ni])
+                    xfi = np.interp(u_grid, ng, xs_fiss_chunks[ni])
+                    xnf = np.interp(u_grid, ng, xs_nufiss_chunks[ni])
+                    if s_idx >= 0:
+                        se0 = builder.sab_e_start[s_idx]
+                        sec = builder.sab_e_count[s_idx]
+                        s_emax = builder.sab_e_max[s_idx]
+                        below = u_grid < s_emax
+                        if np.any(below):
+                            s_ein = np.asarray(builder.sab_e_in[se0 : se0 + sec], dtype=np.float64)
+                            s_xs = np.asarray(builder.sab_xs[se0 : se0 + sec], dtype=np.float64)
+                            xel = np.interp(u_grid[below], ng, xs_el_chunks[ni])
+                            xs_s = np.interp(u_grid[below], s_ein, s_xs)
+                            xt[below] = xt[below] - sfrac * xel + sfrac * xs_s
+                    m_tot += dens * xt
+                    m_abs += dens * xab
+                    m_fiss += dens * xfi
+                    m_nuf += dens * xnf
+
+                mlmin, midlog, mhtab = _build_log_hash_table(u_grid)
+                mat_has_macro[m_idx] = 1
+                mat_e_start[m_idx] = mat_e_cursor
+                mat_e_count[m_idx] = len(u_grid)
+                mat_log_e_min[m_idx] = mlmin
+                mat_inv_dlog_e[m_idx] = midlog
+                mat_hash_table[m_idx] = mhtab
+                mat_e_chunks.append(u_grid)
+                mat_tot_chunks.append(m_tot)
+                mat_abs_chunks.append(m_abs)
+                mat_fiss_chunks.append(m_fiss)
+                mat_nuf_chunks.append(m_nuf)
+                mat_e_cursor += len(u_grid)
+                macro_used_bytes += est_bytes
 
     def _ti(seq, fallback=0) -> torch.Tensor:
         if isinstance(seq, np.ndarray):
@@ -1274,6 +1391,12 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
     xs_fiss_all = np.concatenate(xs_fiss_chunks) if xs_fiss_chunks else np.zeros(2, dtype=np.float64)
     xs_nufiss_all = np.concatenate(xs_nufiss_chunks) if xs_nufiss_chunks else np.zeros(2, dtype=np.float64)
 
+    mat_e_all = np.concatenate(mat_e_chunks) if mat_e_chunks else np.array([1e-5, 2e7], dtype=np.float64)
+    mat_tot_all = np.concatenate(mat_tot_chunks) if mat_tot_chunks else np.zeros(2, dtype=np.float64)
+    mat_abs_all = np.concatenate(mat_abs_chunks) if mat_abs_chunks else np.zeros(2, dtype=np.float64)
+    mat_fiss_all = np.concatenate(mat_fiss_chunks) if mat_fiss_chunks else np.zeros(2, dtype=np.float64)
+    mat_nuf_all = np.concatenate(mat_nuf_chunks) if mat_nuf_chunks else np.zeros(2, dtype=np.float64)
+
     return CompiledCEXS(
         n_materials=n_mats,
         n_nuclides=n_nucs,
@@ -1288,6 +1411,19 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
         mat_nuc_density=_tf(mat_nuc_dens_list),
         mat_nuc_sab_idx=_ti(mat_nuc_sab_idx_list, -1),
         mat_nuc_sab_frac=_tf(mat_nuc_sab_frac_list),
+        mat_has_macro=_ti(mat_has_macro),
+        mat_e_start=_ti(mat_e_start),
+        mat_e_count=_ti(mat_e_count, 2),
+        mat_log_e_min=_tf(mat_log_e_min),
+        mat_inv_dlog_e=_tf(mat_inv_dlog_e, 1.0),
+        mat_hash_table=_ti(mat_hash_table.ravel()),
+        mat_urr_emin=_tf(mat_urr_emin, 1.0e30),
+        mat_urr_emax=_tf(mat_urr_emax, -1.0),
+        mat_e_grid=_tf(mat_e_all),
+        mat_xs_total=_tf(mat_tot_all),
+        mat_xs_absorption=_tf(mat_abs_all),
+        mat_xs_fission=_tf(mat_fiss_all),
+        mat_xs_nu_fission=_tf(mat_nuf_all),
         nuc_awr=_tf(nuc_awr, 1.0),
         nuc_kT=_tf(nuc_kT, 0.025301),
         nuc_fissionable=_ti(nuc_fissionable),
@@ -1424,6 +1560,7 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
         urr_fiss=_tf(builder.urr_fiss),
         urr_ng=_tf(builder.urr_ng),
         urr_inel_xs=_tf(builder.urr_inel_xs),
+        has_mat_macro=bool(np.any(mat_has_macro != 0)),
         has_sab=(len(builder.sab_e_max) > 0),
         has_urr=(len(builder.urr_e_start) > 0),
         has_fission=bool(np.any(nuc_fissionable != 0)),
