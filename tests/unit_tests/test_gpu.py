@@ -625,3 +625,265 @@ def test_gpu_multi_gpu_workers_consistency(tmp_path, devices, load_balance):
         # Check relative std_dev ratio is ~1.0 (confirms variance is computed on global batch, not per-GPU)
         std_ratio = float(np.median(sg[nz] / sc[nz]))
         assert 0.65 <= std_ratio <= 1.50, f"Unexpected multi-GPU std_dev ratio vs CPU: {std_ratio:.2f}"
+
+
+def _write_simple_mgxs(mgxs_path: Path, n_groups: int, mat_data: dict[str, dict]) -> None:
+    """Write a minimal P0 isotropic multi-group HDF5 library for fixed-source unit tests."""
+    mgxs_path.parent.mkdir(parents=True, exist_ok=True)
+    edges = np.logspace(-2, 7, n_groups + 1)
+    groups = openmc.mgxs.EnergyGroups(edges)
+    xsdata_list = []
+    for name, cfg in mat_data.items():
+        xd = openmc.XSdata(name, groups, num_delayed_groups=0)
+        xd.order = 0
+        xd.set_total(cfg["total"])
+        xd.set_absorption(cfg["absorption"])
+        xd.set_scatter_matrix(np.asarray(cfg["scatter"], dtype=np.float64)[:, :, None])
+        xsdata_list.append(xd)
+    lib = openmc.MGXSLibrary(groups)
+    lib.add_xsdatas(xsdata_list)
+    lib.export_to_hdf5(str(mgxs_path))
+
+
+def test_gpu_fixed_source_void_domain_and_resampling(tmp_path):
+    """Verify fixed-source per-batch resampling, void-cell flux scoring, domain
+    constraints, and discrete energy-group selection against OpenMC CPU."""
+    def _build(mgxs_p: Path, seed: int) -> openmc.Model:
+        # 2 groups: group 0 (fast: 10^2.5..10^7 eV) is weakly absorbing;
+        # group 1 (thermal: 10^-2..10^2.5 eV) is strongly absorbing.
+        # Source emits at 1.0 eV -> group 1, so picking wrong group 0 would fail immediately!
+        _write_simple_mgxs(
+            mgxs_p,
+            n_groups=2,
+            mat_data={
+                "shield": {
+                    "total": [0.05, 0.80],
+                    "absorption": [0.01, 0.60],
+                    "scatter": [[0.04, 0.0], [0.0, 0.20]],
+                }
+            },
+        )
+        mat = openmc.Material(name="shield")
+        mat.add_macroscopic("shield")
+        mats = openmc.Materials([mat])
+        mats.cross_sections = str(mgxs_p)
+
+        r_in = openmc.Sphere(r=3.0)
+        r_out = openmc.Sphere(r=8.0, boundary_type="vacuum")
+        void_cell = openmc.Cell(name="void_cavity", fill=None, region=-r_in)
+        shield_cell = openmc.Cell(name="shield", fill=mat, region=+r_in & -r_out)
+        geom = openmc.Geometry([void_cell, shield_cell])
+
+        src = openmc.IndependentSource()
+        src.space = openmc.stats.Box((-5.0, -5.0, -5.0), (5.0, 5.0, 5.0))
+        src.constraints = {"domains": [void_cell]}
+        src.angle = openmc.stats.Isotropic()
+        src.energy = openmc.stats.Discrete([1.0], [1.0])  # thermal -> group 1
+
+        settings = openmc.Settings()
+        settings.run_mode = "fixed source"
+        settings.energy_mode = "multi-group"
+        settings.particles = 20_000
+        settings.batches = 10
+        settings.seed = seed
+        settings.source = src
+
+        mesh = openmc.RegularMesh()
+        mesh.lower_left = (-8.0, -8.0, -8.0)
+        mesh.upper_right = (8.0, 8.0, 8.0)
+        mesh.dimension = (8, 8, 8)
+        t_mesh = openmc.Tally(tally_id=1, name="mesh_flux")
+        t_mesh.filters = [openmc.MeshFilter(mesh)]
+        t_mesh.scores = ["flux"]
+
+        t_cell = openmc.Tally(tally_id=2, name="cell_flux")
+        t_cell.filters = [openmc.CellFilter([void_cell, shield_cell])]
+        t_cell.scores = ["flux", "absorption"]
+
+        return openmc.Model(geom, mats, settings, openmc.Tallies([t_mesh, t_cell]))
+
+    cpu_dir = tmp_path / "cpu"
+    gpu_dir = tmp_path / "gpu"
+    sp_cpu = _build(cpu_dir / "mgxs.h5", seed=17).run(
+        threads=4, cwd=cpu_dir, openmc_exec=OPENMC_EXEC, output=False
+    )
+    sp_gpu = _build(gpu_dir / "mgxs.h5", seed=31).run(
+        cwd=gpu_dir,
+        output=False,
+        gpu=True,
+        gpu_options={"precision": "float64", "transport_mode": "persistent"},
+    )
+
+    with h5py.File(sp_gpu, "r") as fh:
+        assert int(fh.attrs.get("gpu_lost_particles", -1)) == 0
+        assert int(fh.attrs.get("gpu_max_event_kills", -1)) == 0
+
+    with openmc.StatePoint(str(sp_cpu)) as sc, openmc.StatePoint(str(sp_gpu)) as sg:
+        # Void cell flux, shield flux, and shield absorption must match CPU within 3.5 sigma
+        tc2, tg2 = sc.get_tally(id=2), sg.get_tally(id=2)
+        # Cell 0 = void_cavity: flux > 0, absorption == 0, non-zero batch std_dev (resampling!)
+        void_flux_c, void_std_c = float(tc2.mean[0, 0, 0]), float(tc2.std_dev[0, 0, 0])
+        void_flux_g, void_std_g = float(tg2.mean[0, 0, 0]), float(tg2.std_dev[0, 0, 0])
+        assert void_flux_g > 1.0, f"Void cell flux was not scored: {void_flux_g}"
+        assert void_std_g > 0.0, "Zero batch-to-batch variance indicates fixed source was not resampled!"
+        assert float(tg2.mean[0, 0, 1]) == 0.0, "Void cell absorption must be exactly 0"
+        z_void = abs(void_flux_g - void_flux_c) / np.hypot(void_std_g, void_std_c)
+        assert z_void < 3.5, f"Void flux mismatch: CPU={void_flux_c:.5f}, GPU={void_flux_g:.5f}, z={z_void:.2f}"
+
+        # Shield cell flux & absorption (strongly sensitive to group 1 vs group 0!)
+        for sidx, sname in enumerate(("flux", "absorption")):
+            mc, sdc = float(tc2.mean[1, 0, sidx]), float(tc2.std_dev[1, 0, sidx])
+            mg, sdg = float(tg2.mean[1, 0, sidx]), float(tg2.std_dev[1, 0, sidx])
+            z = abs(mg - mc) / np.hypot(sdg, sdc)
+            assert z < 3.5, f"Shield {sname} mismatch: CPU={mc:.5f}, GPU={mg:.5f}, z={z:.2f}"
+
+        # Total mesh flux (includes void + shield voxels)
+        tc1, tg1 = sc.get_tally(id=1), sg.get_tally(id=1)
+        tot_c, tot_g = float(tc1.mean.sum()), float(tg1.mean.sum())
+        assert abs(tot_g - tot_c) / tot_c < 0.02, f"Mesh total flux mismatch: CPU={tot_c:.4f}, GPU={tot_g:.4f}"
+
+
+def test_gpu_neighbor_list_concentric_shells(tmp_path):
+    """Verify surface-to-cell neighbor list fast path on 20 concentric spherical shells."""
+    def _build(mgxs_p: Path, seed: int) -> openmc.Model:
+        _write_simple_mgxs(
+            mgxs_p,
+            n_groups=1,
+            mat_data={"h_vac": {"total": [1.0e-10], "absorption": [0.0], "scatter": [[1.0e-10]]}},
+        )
+        mat = openmc.Material(name="h_vac")
+        mat.add_macroscopic("h_vac")
+        mats = openmc.Materials([mat])
+        mats.cross_sections = str(mgxs_p)
+
+        radii = np.linspace(1.0, 20.0, 21)
+        spheres = [openmc.Sphere(r=float(r)) for r in radii]
+        spheres[-1].boundary_type = "vacuum"
+        cells = [openmc.Cell(fill=mat, region=-spheres[0])]
+        for i in range(1, len(spheres)):
+            cells.append(openmc.Cell(fill=mat, region=+spheres[i - 1] & -spheres[i]))
+        geom = openmc.Geometry(cells)
+
+        src = openmc.IndependentSource()
+        src.space = openmc.stats.Point((0.0, 0.0, 0.0))
+        src.energy = openmc.stats.delta_function(1.0e6)
+
+        settings = openmc.Settings()
+        settings.run_mode = "fixed source"
+        settings.energy_mode = "multi-group"
+        settings.particles = 20_000
+        settings.batches = 5
+        settings.seed = seed
+        settings.source = src
+
+        t_flux = openmc.Tally(tally_id=1, name="total_flux")
+        t_flux.scores = ["flux"]
+        return openmc.Model(geom, mats, settings, openmc.Tallies([t_flux]))
+
+    gpu_dir = tmp_path / "gpu_shells"
+    model = _build(gpu_dir / "mgxs.h5", seed=123)
+    from openmc.gpu.engine import GPUSimulation
+
+    sim = GPUSimulation(model, cwd=gpu_dir, precision="float64", transport_mode="persistent")
+    assert sim.geom_ir.has_neighbor_list is True
+    sp_gpu = sim.run(output=False)
+    assert sim.lost_particles == 0
+    assert sim.max_event_kills == 0
+
+    with openmc.StatePoint(str(sp_gpu)) as sg:
+        # Exact analytical track length from center of R=20 vacuum sphere is 20.0 cm!
+        flux_val = float(sg.get_tally(id=1).mean[0, 0, 0])
+        assert abs(flux_val - 20.0) < 1e-6, f"Expected exact 20.0 cm path length, got {flux_val}"
+
+
+def test_gpu_fine_mesh_dda_over_256_voxels(tmp_path):
+    """Verify RegularMesh 3D DDA scores >256 voxels along a single track without truncation."""
+    mgxs_p = tmp_path / "mgxs.h5"
+    _write_simple_mgxs(
+        mgxs_p,
+        n_groups=1,
+        mat_data={"vac": {"total": [1.0e-12], "absorption": [0.0], "scatter": [[1.0e-12]]}},
+    )
+    mat = openmc.Material(name="vac")
+    mat.add_macroscopic("vac")
+    mats = openmc.Materials([mat])
+    mats.cross_sections = str(mgxs_p)
+
+    # Box x in [0, 300], y,z in [-5, 5]; particles start at x=0.01 and stream across up to 300 voxels
+    x0 = openmc.XPlane(0.0, boundary_type="vacuum")
+    x1 = openmc.XPlane(300.0, boundary_type="vacuum")
+    y0 = openmc.YPlane(-500.0, boundary_type="vacuum")
+    y1 = openmc.YPlane(500.0, boundary_type="vacuum")
+    z0 = openmc.ZPlane(-500.0, boundary_type="vacuum")
+    z1 = openmc.ZPlane(500.0, boundary_type="vacuum")
+    cell = openmc.Cell(fill=mat, region=+x0 & -x1 & +y0 & -y1 & +z0 & -z1)
+    geom = openmc.Geometry([cell])
+
+    src = openmc.IndependentSource()
+    src.space = openmc.stats.Point((0.01, 0.0, 0.0))
+    src.energy = openmc.stats.delta_function(1.0e6)
+
+    settings = openmc.Settings()
+    settings.run_mode = "fixed source"
+    settings.energy_mode = "multi-group"
+    settings.particles = 10_000
+    settings.batches = 5
+    settings.seed = 42
+    settings.source = src
+
+    mesh = openmc.RegularMesh()
+    mesh.lower_left = (0.0, -500.0, -500.0)
+    mesh.upper_right = (300.0, 500.0, 500.0)
+    mesh.dimension = (300, 1, 1)  # 300 x-voxels > old 256 cap!
+
+    t_mesh = openmc.Tally(tally_id=1, name="fine_mesh")
+    t_mesh.filters = [openmc.MeshFilter(mesh)]
+    t_mesh.scores = ["flux"]
+
+    t_tot = openmc.Tally(tally_id=2, name="global_flux")
+    t_tot.scores = ["flux"]
+
+    model = openmc.Model(geom, mats, settings, openmc.Tallies([t_mesh, t_tot]))
+    sp_gpu = model.run(
+        cwd=tmp_path / "run",
+        output=False,
+        gpu=True,
+        gpu_options={"precision": "float64", "transport_mode": "persistent"},
+    )
+    with openmc.StatePoint(str(sp_gpu)) as sg:
+        mesh_vals = sg.get_tally(id=1).mean.ravel()
+        tot_flux = float(sg.get_tally(id=2).mean[0, 0, 0])
+        # Sum across all 300 voxels must equal global track-length flux identically,
+        # and the final voxels (idx >= 260) must be strictly non-zero!
+        assert float(mesh_vals[260:].sum()) > 0.0, "DDA truncated voxels beyond index 256!"
+        assert abs(float(mesh_vals.sum()) - tot_flux) / tot_flux < 1e-10, (
+            f"Fine-mesh sum ({mesh_vals.sum():.6f}) != global flux ({tot_flux:.6f})"
+        )
+
+
+def test_gpu_merge_surfaces_neighbor_list():
+    """Verify compile_geometry honors Geometry(merge_surfaces=True) and links shared neighbors."""
+    import torch
+    from openmc.gpu.geometry_ir import compile_geometry
+
+    mat = openmc.Material(name="m")
+    # Two adjacent boxes sharing two duplicate x=0 planes
+    x_l = openmc.XPlane(-1.0, boundary_type="vacuum")
+    x_r = openmc.XPlane(1.0, boundary_type="vacuum")
+    x_mid_a = openmc.Plane(a=1.0, b=0.0, c=0.0, d=0.0)
+    x_mid_b = openmc.Plane(a=1.0, b=0.0, c=0.0, d=0.0)
+    y_l = openmc.YPlane(-1.0, boundary_type="vacuum")
+    y_r = openmc.YPlane(1.0, boundary_type="vacuum")
+    z_l = openmc.ZPlane(-1.0, boundary_type="vacuum")
+    z_r = openmc.ZPlane(1.0, boundary_type="vacuum")
+
+    c1 = openmc.Cell(fill=mat, region=+x_l & -x_mid_a & +y_l & -y_r & +z_l & -z_r)
+    c2 = openmc.Cell(fill=mat, region=+x_mid_b & -x_r & +y_l & -y_r & +z_l & -z_r)
+    geom = openmc.Geometry([c1, c2], merge_surfaces=True)
+
+    gir = compile_geometry(geom, {mat.id: 0}, torch.device("cuda:0"), torch.float64)
+    # 8 surfaces originally -> 7 after merging x_mid_a and x_mid_b
+    assert gir.n_surfaces == 7, f"Expected 7 merged surfaces, got {gir.n_surfaces}"
+    nb_counts = gir.surf_nb_count.cpu().numpy()
+    # The merged shared plane + y/z planes touch both cells (nb_count == 2)
+    assert int(np.sum(nb_counts == 2)) >= 5, f"Expected merged shared plane to have 2 neighbors: {nb_counts}"
