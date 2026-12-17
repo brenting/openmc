@@ -35,9 +35,23 @@ FILT_CELL = 3
 FILT_MATERIAL = 4
 FILT_UNIVERSE = 5
 
+# Mesh type codes
+MESH_NONE = 0
+MESH_REGULAR = 1
+MESH_CYLINDRICAL = 2
+
 # Estimator codes
 EST_TRACKLENGTH = 0
 EST_COLLISION = 1
+
+# EnergyFunctionFilter interpolation codes (matches OpenMC Interpolation enum)
+EFUNC_INTERP_TO_CODE = {
+    "histogram": 1,
+    "linear-linear": 2,
+    "linear-log": 3,
+    "log-linear": 4,
+    "log-log": 5,
+}
 
 
 @dataclass
@@ -55,11 +69,16 @@ class CompiledTallySpec:
     n_filter_bins: int
     n_score_bins: int
 
-    # Per-filter compiled attributes (up to 2 filters supported per tally on GPU)
-    mesh_idx: int = -1  # index into CompiledTallies.meshes
+    # Per-filter compiled attributes
+    mesh_idx: int = -1  # index into CompiledTallies.meshes or cyl_meshes
     mesh_stride: int = 0
-    energy_lut_idx: int = -1  # index into CompiledTallies.energy_luts
+    mesh_type: int = MESH_NONE
+    energy_lut_idx: int = -1  # MG: index into CompiledTallies.energy_lut
+    ce_energy_idx: int = -1   # CE: index into CompiledTallies.ce_efilt_*
     energy_stride: int = 0
+    efunc_idx: int = -1       # CE: index into CompiledTallies.efunc_*
+    pfilt_bin: int = -1       # -1=no filter, >=0=neutron bin idx, -2=no neutron bin
+    pfilt_stride: int = 0
     cell_lut_idx: int = -1
     cell_stride: int = 0
     mat_lut_idx: int = -1
@@ -70,6 +89,7 @@ class CompiledTallySpec:
     # Offset into the flat GPU batch buffer: shape [n_stripes, n_filter_bins * n_score_bins]
     buf_offset: int = 0
     n_stripes: int = 1
+    is_internal: bool = False
 
     # Active-batch running sums on GPU (float64): shape [n_filter_bins, n_score_bins]
     sum_buf: torch.Tensor | None = None
@@ -98,11 +118,28 @@ class CompiledMesh:
 
 
 @dataclass
+class CompiledCylMesh:
+    """Flat CylindricalMesh geometry for exact r-phi-z ray traversal on GPU."""
+
+    mesh_id: int
+    nr: int
+    nphi: int
+    nz: int
+    ox: float
+    oy: float
+    oz: float
+    r_grid: np.ndarray
+    phi_grid: np.ndarray
+    z_grid: np.ndarray
+
+
+@dataclass
 class CompiledTallies:
     """All compiled tallies and GPU buffers for a simulation."""
 
     specs: list[CompiledTallySpec]
     meshes: list[CompiledMesh]
+    cyl_meshes: list[CompiledCylMesh]
 
     # Flat GPU batch scoring buffer (float64) zeroed at start of each active batch
     batch_buf: torch.Tensor
@@ -119,8 +156,13 @@ class CompiledTallies:
 
     tally_mesh_idx: torch.Tensor     # int32 [T] (-1 if no MeshFilter)
     tally_mesh_stride: torch.Tensor  # int32 [T]
-    tally_energy_idx: torch.Tensor   # int32 [T] (-1 if no EnergyFilter)
+    tally_mesh_type: torch.Tensor    # int32 [T] (0=none, 1=regular, 2=cylindrical)
+    tally_energy_idx: torch.Tensor   # int32 [T] (-1 if no MG EnergyFilter)
+    tally_ce_e_idx: torch.Tensor     # int32 [T] (-1 if no CE EnergyFilter)
     tally_energy_stride: torch.Tensor
+    tally_efunc_idx: torch.Tensor    # int32 [T] (-1 if no EnergyFunctionFilter)
+    tally_pfilt_bin: torch.Tensor    # int32 [T] (-1=none, >=0=neutron bin, -2=never match)
+    tally_pfilt_stride: torch.Tensor
     tally_cell_idx: torch.Tensor     # int32 [T] (-1 if no CellFilter)
     tally_cell_stride: torch.Tensor
     tally_mat_idx: torch.Tensor      # int32 [T] (-1 if no MaterialFilter)
@@ -128,7 +170,7 @@ class CompiledTallies:
     tally_univ_idx: torch.Tensor     # int32 [T] (-1 if no UniverseFilter)
     tally_univ_stride: torch.Tensor
 
-    # Mesh parameter arrays [max(1, n_meshes)]
+    # RegularMesh parameter arrays [max(1, n_meshes)]
     mesh_nx: torch.Tensor
     mesh_ny: torch.Tensor
     mesh_nz: torch.Tensor
@@ -146,7 +188,31 @@ class CompiledTallies:
     mesh_inv_wz: torch.Tensor
     mesh_z_unbounded: torch.Tensor
 
-    # Lookup tables for Energy / Cell / Material / Universe filters
+    # CylindricalMesh parameter arrays [max(1, n_cyl_meshes)]
+    cyl_nr: torch.Tensor
+    cyl_nphi: torch.Tensor
+    cyl_nz: torch.Tensor
+    cyl_ox: torch.Tensor
+    cyl_oy: torch.Tensor
+    cyl_oz: torch.Tensor
+    cyl_r_start: torch.Tensor
+    cyl_phi_start: torch.Tensor
+    cyl_z_start: torch.Tensor
+    cyl_r_grid: torch.Tensor
+    cyl_phi_grid: torch.Tensor
+    cyl_z_grid: torch.Tensor
+
+    # CE EnergyFilter & EnergyFunctionFilter tables (float64)
+    ce_efilt_start: torch.Tensor
+    ce_efilt_count: torch.Tensor
+    ce_efilt_edges: torch.Tensor
+    efunc_start: torch.Tensor
+    efunc_count: torch.Tensor
+    efunc_interp: torch.Tensor
+    efunc_e: torch.Tensor
+    efunc_y: torch.Tensor
+
+    # Lookup tables for Energy (MG) / Cell / Material / Universe filters
     energy_lut: torch.Tensor  # int32 [max(1, n_eluts), G] -> ebin or -1
     cell_lut: torch.Tensor    # int32 [max(1, n_cluts), n_cells] -> cbin or -1
     mat_lut: torch.Tensor     # int32 [max(1, n_mluts), n_mats] -> mbin or -1
@@ -155,18 +221,22 @@ class CompiledTallies:
     # Fast-path flags for Triton constexpr specialization
     has_any_tally: bool = False
     has_mesh_tally: bool = False
+    has_cyl_mesh_tally: bool = False
     has_collision_tally: bool = False
+    has_efunc_filter: bool = False
 
     def reset_batch(self) -> None:
         if self.has_any_tally:
             self.batch_buf.zero_()
 
-    def accumulate_batch(self, n_particles: int) -> None:
+    def accumulate_batch(self, n_particles: int, *, include_internal_only: bool = False) -> None:
         """Accumulate completed active batch into sum / sum_sq (normalized per particle)."""
         if not self.has_any_tally:
             return
         inv_n = 1.0 / float(n_particles)
         for spec in self.specs:
+            if include_internal_only and not spec.is_internal:
+                continue
             n_vals = spec.n_filter_bins * spec.n_score_bins
             total_len = spec.n_stripes * n_vals
             raw = self.batch_buf[spec.buf_offset : spec.buf_offset + total_len]
@@ -182,7 +252,6 @@ class CompiledTallies:
 def _build_energy_lut(filt: openmc.EnergyFilter, mgxs_ir: CompiledMGXS) -> np.ndarray:
     """Map each MG group index g (0=fast..G-1=thermal) to its EnergyFilter bin."""
     bins = np.asarray(filt.bins, dtype=np.float64)
-    # OpenMC EnergyFilter.bins has shape (n_bins, 2)
     if bins.ndim == 2:
         edges = np.concatenate([bins[:, 0], [bins[-1, 1]]])
     else:
@@ -191,7 +260,6 @@ def _build_energy_lut(filt: openmc.EnergyFilter, mgxs_ir: CompiledMGXS) -> np.nd
     G = mgxs_ir.n_groups
     lut = np.full(G, -1, dtype=np.int32)
 
-    # Exact match shortcut (matches OpenMC EnergyFilter::set_bins)
     if n_ebins == G and np.allclose(edges, mgxs_ir.group_edges_asc, rtol=1e-12, atol=0.0):
         for g in range(G):
             lut[g] = G - 1 - g
@@ -206,19 +274,46 @@ def _build_energy_lut(filt: openmc.EnergyFilter, mgxs_ir: CompiledMGXS) -> np.nd
     return lut
 
 
+def _extract_energy_edges(filt: openmc.EnergyFilter) -> np.ndarray:
+    bins = np.asarray(filt.bins, dtype=np.float64)
+    if bins.ndim == 2:
+        return np.concatenate([bins[:, 0], [bins[-1, 1]]])
+    return bins
+
+
 def compile_tallies(
     model: openmc.Model,
     geom_ir: CompiledGeometry,
-    mgxs_ir: CompiledMGXS,
+    mgxs_ir: CompiledMGXS | None,
     device: torch.device,
     float_dtype: torch.dtype,
+    *,
+    material_id_to_idx: dict[int, int] | None = None,
+    extra_tallies: list[openmc.Tally] | None = None,
 ) -> CompiledTallies:
-    """Compile model.tallies into GPU scoring tables and buffers."""
+    """Compile model.tallies (and optional internal tallies) into GPU scoring tables and buffers."""
+    is_ce = mgxs_ir is None
+    if material_id_to_idx is None:
+        material_id_to_idx = mgxs_ir.material_id_to_idx if mgxs_ir is not None else {}
+    n_materials = max(1, len(material_id_to_idx))
+
     specs: list[CompiledTallySpec] = []
     meshes: list[CompiledMesh] = []
     mesh_id_to_idx: dict[int, int] = {}
+    cyl_meshes: list[CompiledCylMesh] = []
+    cyl_mesh_id_to_idx: dict[int, int] = {}
 
     energy_luts: list[np.ndarray] = []
+    ce_efilt_start_list: list[int] = []
+    ce_efilt_count_list: list[int] = []
+    ce_efilt_edges_list: list[float] = []
+
+    efunc_start_list: list[int] = []
+    efunc_count_list: list[int] = []
+    efunc_interp_list: list[int] = []
+    efunc_e_list: list[float] = []
+    efunc_y_list: list[float] = []
+
     cell_luts: list[np.ndarray] = []
     mat_luts: list[np.ndarray] = []
     univ_luts: list[np.ndarray] = []
@@ -226,7 +321,11 @@ def compile_tallies(
     score_codes_flat: list[int] = []
     buf_offset = 0
 
-    for tally in model.tallies:
+    all_tallies: list[tuple[openmc.Tally, bool]] = [(t, False) for t in model.tallies]
+    if extra_tallies:
+        all_tallies.extend((t, True) for t in extra_tallies)
+
+    for tally, is_internal in all_tallies:
         if tally.nuclides and tally.nuclides != ["total"]:
             raise NotImplementedError(
                 f"Tally {tally.id} nuclide-specific scoring ({tally.nuclides}) is not supported on GPU."
@@ -263,8 +362,13 @@ def compile_tallies(
 
         mesh_idx = -1
         mesh_stride = 0
+        mesh_type = MESH_NONE
         energy_idx = -1
+        ce_energy_idx = -1
         energy_stride = 0
+        efunc_idx = -1
+        pfilt_bin = -1
+        pfilt_stride = 0
         cell_idx = -1
         cell_stride = 0
         mat_idx = -1
@@ -279,44 +383,99 @@ def compile_tallies(
                 if getattr(filt, "translation", None) is not None or getattr(filt, "rotation", None) is not None:
                     raise NotImplementedError("Translated/rotated MeshFilter is not supported on GPU.")
                 m = filt.mesh
-                if not isinstance(m, openmc.RegularMesh):
-                    raise NotImplementedError(f"Mesh type {type(m).__name__} is not supported on GPU.")
-                if m.id not in mesh_id_to_idx:
-                    dim = list(m.dimension)
-                    ll = list(m.lower_left)
-                    ur = list(m.upper_right)
-                    if len(dim) == 2:
-                        nx, ny, nz = int(dim[0]), int(dim[1]), 1
-                        llx, lly, llz = float(ll[0]), float(ll[1]), -1.0e30
-                        urx, ury, urz = float(ur[0]), float(ur[1]), 1.0e30
-                        z_unbounded = True
-                    else:
-                        nx, ny, nz = int(dim[0]), int(dim[1]), int(dim[2])
-                        llx, lly, llz = float(ll[0]), float(ll[1]), float(ll[2])
-                        urx, ury, urz = float(ur[0]), float(ur[1]), float(ur[2])
-                        z_unbounded = (nz == 1) and ((urz - llz) > 1.0e20)
-                    wx = (urx - llx) / nx
-                    wy = (ury - lly) / ny
-                    wz = 1.0 if z_unbounded else (urz - llz) / nz
-                    mesh_id_to_idx[m.id] = len(meshes)
-                    meshes.append(
-                        CompiledMesh(
-                            mesh_id=m.id,
-                            nx=nx, ny=ny, nz=nz,
-                            llx=llx, lly=lly, llz=llz,
-                            urx=urx, ury=ury, urz=urz,
-                            wx=wx, wy=wy, wz=wz,
-                            z_unbounded=z_unbounded,
+                if isinstance(m, openmc.RegularMesh):
+                    if m.id not in mesh_id_to_idx:
+                        dim = list(m.dimension)
+                        ll = list(m.lower_left)
+                        ur = list(m.upper_right)
+                        if len(dim) == 2:
+                            nx, ny, nz = int(dim[0]), int(dim[1]), 1
+                            llx, lly, llz = float(ll[0]), float(ll[1]), -1.0e30
+                            urx, ury, urz = float(ur[0]), float(ur[1]), 1.0e30
+                            z_unbounded = True
+                        else:
+                            nx, ny, nz = int(dim[0]), int(dim[1]), int(dim[2])
+                            llx, lly, llz = float(ll[0]), float(ll[1]), float(ll[2])
+                            urx, ury, urz = float(ur[0]), float(ur[1]), float(ur[2])
+                            z_unbounded = (nz == 1) and ((urz - llz) > 1.0e20)
+                        wx = (urx - llx) / nx
+                        wy = (ury - lly) / ny
+                        wz = 1.0 if z_unbounded else (urz - llz) / nz
+                        mesh_id_to_idx[m.id] = len(meshes)
+                        meshes.append(
+                            CompiledMesh(
+                                mesh_id=m.id,
+                                nx=nx, ny=ny, nz=nz,
+                                llx=llx, lly=lly, llz=llz,
+                                urx=urx, ury=ury, urz=urz,
+                                wx=wx, wy=wy, wz=wz,
+                                z_unbounded=z_unbounded,
+                            )
                         )
-                    )
-                mesh_idx = mesh_id_to_idx[m.id]
-                mesh_stride = stride
+                    mesh_idx = mesh_id_to_idx[m.id]
+                    mesh_type = MESH_REGULAR
+                    mesh_stride = stride
+                elif isinstance(m, openmc.CylindricalMesh):
+                    if m.id not in cyl_mesh_id_to_idx:
+                        r_grid = np.asarray(m.r_grid, dtype=np.float64)
+                        phi_grid = np.asarray(m.phi_grid, dtype=np.float64)
+                        z_grid = np.asarray(m.z_grid, dtype=np.float64)
+                        orig = np.asarray(m.origin, dtype=np.float64)
+                        cyl_mesh_id_to_idx[m.id] = len(cyl_meshes)
+                        cyl_meshes.append(
+                            CompiledCylMesh(
+                                mesh_id=m.id,
+                                nr=len(r_grid) - 1,
+                                nphi=len(phi_grid) - 1,
+                                nz=len(z_grid) - 1,
+                                ox=float(orig[0]),
+                                oy=float(orig[1]),
+                                oz=float(orig[2]),
+                                r_grid=r_grid,
+                                phi_grid=phi_grid,
+                                z_grid=z_grid,
+                            )
+                        )
+                    mesh_idx = cyl_mesh_id_to_idx[m.id]
+                    mesh_type = MESH_CYLINDRICAL
+                    mesh_stride = stride
+                else:
+                    raise NotImplementedError(f"Mesh type {type(m).__name__} is not supported on GPU.")
             elif isinstance(filt, openmc.EnergyFilter):
-                if energy_idx != -1:
+                if energy_idx != -1 or ce_energy_idx != -1:
                     raise NotImplementedError("Multiple EnergyFilters on one tally are not supported on GPU.")
-                energy_idx = len(energy_luts)
-                energy_luts.append(_build_energy_lut(filt, mgxs_ir))
+                if is_ce:
+                    edges = _extract_energy_edges(filt)
+                    ce_energy_idx = len(ce_efilt_start_list)
+                    ce_efilt_start_list.append(len(ce_efilt_edges_list))
+                    ce_efilt_count_list.append(len(edges))
+                    ce_efilt_edges_list.extend(edges.tolist())
+                else:
+                    energy_idx = len(energy_luts)
+                    energy_luts.append(_build_energy_lut(filt, mgxs_ir))
                 energy_stride = stride
+            elif isinstance(filt, openmc.EnergyFunctionFilter):
+                if efunc_idx != -1:
+                    raise NotImplementedError("Multiple EnergyFunctionFilters on one tally are not supported on GPU.")
+                ef_e = np.asarray(filt.energy, dtype=np.float64)
+                ef_y = np.asarray(filt.y, dtype=np.float64)
+                interp_str = str(getattr(filt, "interpolation", "linear-linear"))
+                interp_code = EFUNC_INTERP_TO_CODE.get(interp_str, 2)
+                efunc_idx = len(efunc_start_list)
+                efunc_start_list.append(len(efunc_e_list))
+                efunc_count_list.append(len(ef_e))
+                efunc_interp_list.append(interp_code)
+                efunc_e_list.extend(ef_e.tolist())
+                efunc_y_list.extend(ef_y.tolist())
+            elif isinstance(filt, openmc.ParticleFilter):
+                if pfilt_bin != -1:
+                    raise NotImplementedError("Multiple ParticleFilters on one tally are not supported on GPU.")
+                bins_p = [str(b).lower() for b in filt.bins]
+                if "neutron" in bins_p:
+                    pfilt_bin = bins_p.index("neutron")
+                else:
+                    pfilt_bin = -2
+                pfilt_stride = stride
             elif isinstance(filt, openmc.CellFilter):
                 if cell_idx != -1:
                     raise NotImplementedError("Multiple CellFilters on one tally are not supported on GPU.")
@@ -331,11 +490,11 @@ def compile_tallies(
             elif isinstance(filt, openmc.MaterialFilter):
                 if mat_idx != -1:
                     raise NotImplementedError("Multiple MaterialFilters on one tally are not supported on GPU.")
-                lut = np.full(mgxs_ir.n_materials, -1, dtype=np.int32)
+                lut = np.full(n_materials, -1, dtype=np.int32)
                 for b, mid in enumerate(filt.bins):
                     mid_int = int(mid)
-                    if mid_int in mgxs_ir.material_id_to_idx:
-                        lut[mgxs_ir.material_id_to_idx[mid_int]] = b
+                    if mid_int in material_id_to_idx:
+                        lut[material_id_to_idx[mid_int]] = b
                 mat_idx = len(mat_luts)
                 mat_luts.append(lut)
                 mat_stride = stride
@@ -374,8 +533,13 @@ def compile_tallies(
             n_score_bins=n_score_bins,
             mesh_idx=mesh_idx,
             mesh_stride=mesh_stride,
+            mesh_type=mesh_type,
             energy_lut_idx=energy_idx,
+            ce_energy_idx=ce_energy_idx,
             energy_stride=energy_stride,
+            efunc_idx=efunc_idx,
+            pfilt_bin=pfilt_bin,
+            pfilt_stride=pfilt_stride,
             cell_lut_idx=cell_idx,
             cell_stride=cell_stride,
             mat_lut_idx=mat_idx,
@@ -384,6 +548,7 @@ def compile_tallies(
             univ_stride=univ_stride,
             buf_offset=buf_offset,
             n_stripes=n_stripes,
+            is_internal=is_internal,
             sum_buf=torch.zeros((n_filter_bins, n_score_bins), dtype=torch.float64, device=device),
             sum_sq_buf=torch.zeros((n_filter_bins, n_score_bins), dtype=torch.float64, device=device),
         )
@@ -401,8 +566,13 @@ def compile_tallies(
     t_scs = np.zeros(t_alloc, dtype=np.int32)
     t_midx = np.full(t_alloc, -1, dtype=np.int32)
     t_mstr = np.zeros(t_alloc, dtype=np.int32)
+    t_mtype = np.full(t_alloc, MESH_NONE, dtype=np.int32)
     t_eidx = np.full(t_alloc, -1, dtype=np.int32)
+    t_ceeidx = np.full(t_alloc, -1, dtype=np.int32)
     t_estr = np.zeros(t_alloc, dtype=np.int32)
+    t_efidx = np.full(t_alloc, -1, dtype=np.int32)
+    t_pfbin = np.full(t_alloc, -1, dtype=np.int32)
+    t_pfstr = np.zeros(t_alloc, dtype=np.int32)
     t_cidx = np.full(t_alloc, -1, dtype=np.int32)
     t_cstr = np.zeros(t_alloc, dtype=np.int32)
     t_matidx = np.full(t_alloc, -1, dtype=np.int32)
@@ -421,8 +591,13 @@ def compile_tallies(
         sc_pos += sp.n_score_bins
         t_midx[i] = sp.mesh_idx
         t_mstr[i] = sp.mesh_stride
+        t_mtype[i] = sp.mesh_type
         t_eidx[i] = sp.energy_lut_idx
+        t_ceeidx[i] = sp.ce_energy_idx
         t_estr[i] = sp.energy_stride
+        t_efidx[i] = sp.efunc_idx
+        t_pfbin[i] = sp.pfilt_bin
+        t_pfstr[i] = sp.pfilt_stride
         t_cidx[i] = sp.cell_lut_idx
         t_cstr[i] = sp.cell_stride
         t_matidx[i] = sp.mat_lut_idx
@@ -433,7 +608,7 @@ def compile_tallies(
     if not score_codes_flat:
         score_codes_flat = [0]
 
-    # Mesh arrays
+    # RegularMesh arrays
     m_alloc = max(1, len(meshes))
     m_nx = np.ones(m_alloc, dtype=np.int32)
     m_ny = np.ones(m_alloc, dtype=np.int32)
@@ -460,20 +635,54 @@ def compile_tallies(
         m_iwx[i], m_iwy[i], m_iwz[i] = 1.0 / cm.wx, 1.0 / cm.wy, 1.0 / cm.wz
         m_zunb[i] = 1 if cm.z_unbounded else 0
 
+    # CylindricalMesh arrays
+    cm_alloc = max(1, len(cyl_meshes))
+    c_nr = np.ones(cm_alloc, dtype=np.int32)
+    c_nphi = np.ones(cm_alloc, dtype=np.int32)
+    c_nz = np.ones(cm_alloc, dtype=np.int32)
+    c_ox = np.zeros(cm_alloc, dtype=np.float64)
+    c_oy = np.zeros(cm_alloc, dtype=np.float64)
+    c_oz = np.zeros(cm_alloc, dtype=np.float64)
+    c_r_start = np.zeros(cm_alloc, dtype=np.int32)
+    c_phi_start = np.zeros(cm_alloc, dtype=np.int32)
+    c_z_start = np.zeros(cm_alloc, dtype=np.int32)
+    c_r_list: list[float] = []
+    c_phi_list: list[float] = []
+    c_z_list: list[float] = []
+
+    for i, cm in enumerate(cyl_meshes):
+        c_nr[i], c_nphi[i], c_nz[i] = cm.nr, cm.nphi, cm.nz
+        c_ox[i], c_oy[i], c_oz[i] = cm.ox, cm.oy, cm.oz
+        c_r_start[i] = len(c_r_list)
+        c_phi_start[i] = len(c_phi_list)
+        c_z_start[i] = len(c_z_list)
+        c_r_list.extend(cm.r_grid.tolist())
+        c_phi_list.extend(cm.phi_grid.tolist())
+        c_z_list.extend(cm.z_grid.tolist())
+    if not c_r_list:
+        c_r_list = [0.0, 1.0]
+        c_phi_list = [0.0, 2.0 * np.pi]
+        c_z_list = [-1.0, 1.0]
+
     def _ti(arr):
-        return torch.as_tensor(np.ascontiguousarray(arr), dtype=torch.int32, device=device)
+        return torch.as_tensor(np.ascontiguousarray(arr, dtype=np.int32), dtype=torch.int32, device=device)
 
     def _tf(arr):
-        return torch.as_tensor(np.ascontiguousarray(arr), dtype=float_dtype, device=device)
+        return torch.as_tensor(np.ascontiguousarray(arr, dtype=np.float64), dtype=float_dtype, device=device)
 
-    elut_arr = np.stack(energy_luts, axis=0) if energy_luts else np.full((1, mgxs_ir.n_groups), -1, dtype=np.int32)
+    def _tf64(arr):
+        return torch.as_tensor(np.ascontiguousarray(arr, dtype=np.float64), dtype=torch.float64, device=device)
+
+    n_groups_dummy = mgxs_ir.n_groups if mgxs_ir is not None else 1
+    elut_arr = np.stack(energy_luts, axis=0) if energy_luts else np.full((1, n_groups_dummy), -1, dtype=np.int32)
     clut_arr = np.stack(cell_luts, axis=0) if cell_luts else np.full((1, max(1, geom_ir.n_cells)), -1, dtype=np.int32)
-    mlut_arr = np.stack(mat_luts, axis=0) if mat_luts else np.full((1, max(1, mgxs_ir.n_materials)), -1, dtype=np.int32)
+    mlut_arr = np.stack(mat_luts, axis=0) if mat_luts else np.full((1, n_materials), -1, dtype=np.int32)
     ulut_arr = np.stack(univ_luts, axis=0) if univ_luts else np.full((1, max(1, geom_ir.n_universes)), -1, dtype=np.int32)
 
     return CompiledTallies(
         specs=specs,
         meshes=meshes,
+        cyl_meshes=cyl_meshes,
         batch_buf=torch.zeros(max(1, buf_offset), dtype=torch.float64, device=device),
         n_tallies=n_tallies,
         tally_est=_ti(t_est),
@@ -482,11 +691,16 @@ def compile_tallies(
         tally_stripes=_ti(t_stripes),
         tally_n_scores=_ti(t_nsc),
         tally_score_start=_ti(t_scs),
-        tally_score_codes=_ti(np.array(score_codes_flat, dtype=np.int32)),
+        tally_score_codes=_ti(score_codes_flat),
         tally_mesh_idx=_ti(t_midx),
         tally_mesh_stride=_ti(t_mstr),
+        tally_mesh_type=_ti(t_mtype),
         tally_energy_idx=_ti(t_eidx),
+        tally_ce_e_idx=_ti(t_ceeidx),
         tally_energy_stride=_ti(t_estr),
+        tally_efunc_idx=_ti(t_efidx),
+        tally_pfilt_bin=_ti(t_pfbin),
+        tally_pfilt_stride=_ti(t_pfstr),
         tally_cell_idx=_ti(t_cidx),
         tally_cell_stride=_ti(t_cstr),
         tally_mat_idx=_ti(t_matidx),
@@ -509,11 +723,33 @@ def compile_tallies(
         mesh_inv_wy=_tf(m_iwy),
         mesh_inv_wz=_tf(m_iwz),
         mesh_z_unbounded=_ti(m_zunb),
+        cyl_nr=_ti(c_nr),
+        cyl_nphi=_ti(c_nphi),
+        cyl_nz=_ti(c_nz),
+        cyl_ox=_tf64(c_ox),
+        cyl_oy=_tf64(c_oy),
+        cyl_oz=_tf64(c_oz),
+        cyl_r_start=_ti(c_r_start),
+        cyl_phi_start=_ti(c_phi_start),
+        cyl_z_start=_ti(c_z_start),
+        cyl_r_grid=_tf64(c_r_list),
+        cyl_phi_grid=_tf64(c_phi_list),
+        cyl_z_grid=_tf64(c_z_list),
+        ce_efilt_start=_ti(ce_efilt_start_list if ce_efilt_start_list else [0]),
+        ce_efilt_count=_ti(ce_efilt_count_list if ce_efilt_count_list else [2]),
+        ce_efilt_edges=_tf64(ce_efilt_edges_list if ce_efilt_edges_list else [0.0, 2.0e7]),
+        efunc_start=_ti(efunc_start_list if efunc_start_list else [0]),
+        efunc_count=_ti(efunc_count_list if efunc_count_list else [2]),
+        efunc_interp=_ti(efunc_interp_list if efunc_interp_list else [2]),
+        efunc_e=_tf64(efunc_e_list if efunc_e_list else [0.0, 2.0e7]),
+        efunc_y=_tf64(efunc_y_list if efunc_y_list else [1.0, 1.0]),
         energy_lut=_ti(elut_arr),
         cell_lut=_ti(clut_arr),
         mat_lut=_ti(mlut_arr),
         univ_lut=_ti(ulut_arr),
         has_any_tally=(n_tallies > 0),
         has_mesh_tally=(len(meshes) > 0),
+        has_cyl_mesh_tally=(len(cyl_meshes) > 0),
         has_collision_tally=any(sp.estimator_code == EST_COLLISION for sp in specs),
+        has_efunc_filter=(len(efunc_start_list) > 0),
     )

@@ -124,6 +124,30 @@ def run_model(
     Path
         Path to the generated ``statepoint.<N>.h5`` file.
     """
+    energy_mode = model.settings.energy_mode or "continuous-energy"
+    if energy_mode == "continuous-energy":
+        from .ce_engine import CEGPUSimulation
+        from .multi_gpu import resolve_devices as _resolve_devs
+
+        if devices is not None or num_gpus is not None or min_free_memory_gb is not None:
+            resolved = _resolve_devs(
+                devices if devices is not None else "auto",
+                num_gpus=num_gpus,
+                min_free_memory_gb=min_free_memory_gb,
+            )
+            target_device = resolved[0]
+        else:
+            target_device = device
+
+        sim = CEGPUSimulation(
+            model=model,
+            particles=particles,
+            cwd=cwd,
+            block_size=block_size,
+            device=target_device,
+        )
+        return sim.run(output=output, warmup=warmup)
+
     from .engine import GPUSimulation
     from .multi_gpu import DistributedGPUSimulation, MultiGPUSimulation, resolve_devices
 

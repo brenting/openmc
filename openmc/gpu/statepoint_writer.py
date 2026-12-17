@@ -55,6 +55,36 @@ def _write_regular_mesh(meshes_group: h5py.Group, mesh: openmc.RegularMesh) -> N
     mg.create_dataset("width", data=width)
 
 
+def _write_cylindrical_mesh(meshes_group: h5py.Group, mesh: openmc.CylindricalMesh) -> None:
+    mg = meshes_group.create_group(f"mesh {mesh.id}")
+    mg.attrs["id"] = np.int32(mesh.id)
+    if mesh.name:
+        _write_str_dataset(mg, "name", str(mesh.name))
+    _write_str_dataset(mg, "type", "cylindrical")
+    mg.create_dataset("origin", data=np.asarray(mesh.origin, dtype=np.float64))
+    mg.create_dataset("r_grid", data=np.asarray(mesh.r_grid, dtype=np.float64))
+    mg.create_dataset("phi_grid", data=np.asarray(mesh.phi_grid, dtype=np.float64))
+    mg.create_dataset("z_grid", data=np.asarray(mesh.z_grid, dtype=np.float64))
+
+
+def _write_mesh(meshes_group: h5py.Group, mesh: openmc.MeshBase) -> None:
+    if isinstance(mesh, openmc.RegularMesh):
+        _write_regular_mesh(meshes_group, mesh)
+    elif isinstance(mesh, openmc.CylindricalMesh):
+        _write_cylindrical_mesh(meshes_group, mesh)
+    else:
+        raise NotImplementedError(f"Statepoint writer does not support mesh {type(mesh)}")
+
+
+EFUNC_INTERP_CODES = {
+    "histogram": 1,
+    "linear-linear": 2,
+    "linear-log": 3,
+    "log-linear": 4,
+    "log-log": 5,
+}
+
+
 def _write_filter(filters_group: h5py.Group, filt: openmc.Filter) -> None:
     fg = filters_group.create_group(f"filter {filt.id}")
     if isinstance(filt, openmc.MeshFilter):
@@ -67,6 +97,17 @@ def _write_filter(filters_group: h5py.Group, filt: openmc.Filter) -> None:
         bins = np.asarray(filt.bins, dtype=np.float64)
         edges = np.concatenate([bins[:, 0], [bins[-1, 1]]]) if bins.ndim == 2 else bins
         fg.create_dataset("bins", data=edges)
+    elif isinstance(filt, openmc.EnergyFunctionFilter):
+        _write_str_dataset(fg, "type", "energyfunction")
+        fg.create_dataset("n_bins", data=np.int32(1))
+        fg.create_dataset("energy", data=np.asarray(filt.energy, dtype=np.float64))
+        y_ds = fg.create_dataset("y", data=np.asarray(filt.y, dtype=np.float64))
+        interp_str = str(getattr(filt, "interpolation", "linear-linear"))
+        y_ds.attrs["interpolation"] = np.int32(EFUNC_INTERP_CODES.get(interp_str, 2))
+    elif isinstance(filt, openmc.ParticleFilter):
+        _write_str_dataset(fg, "type", "particle")
+        fg.create_dataset("n_bins", data=np.int32(filt.num_bins))
+        _write_str_array(fg, "bins", [str(b) for b in filt.bins])
     elif isinstance(filt, openmc.CellFilter):
         _write_str_dataset(fg, "type", "cell")
         fg.create_dataset("n_bins", data=np.int32(filt.num_bins))
@@ -110,6 +151,8 @@ def write_statepoint(
     filepath.parent.mkdir(parents=True, exist_ok=True)
 
     run_mode = model.settings.run_mode or "eigenvalue"
+    energy_mode = model.settings.energy_mode or "continuous-energy"
+    user_specs = [s for s in tallies_ir.specs if not getattr(s, "is_internal", False)]
 
     with h5py.File(filepath, "w") as f:
         f.attrs["filetype"] = np.bytes_(b"statepoint")
@@ -120,7 +163,7 @@ def write_statepoint(
         f.attrs["photon_transport"] = np.int8(0)
         f.attrs["cmfd_on"] = np.int8(0)
         f.attrs["source_present"] = np.int8(1 if source_bank is not None else 0)
-        f.attrs["tallies_present"] = np.int32(1 if tallies_ir.n_tallies > 0 else 0)
+        f.attrs["tallies_present"] = np.int32(1 if len(user_specs) > 0 else 0)
 
         if gpu_metadata:
             for k, v in gpu_metadata.items():
@@ -131,7 +174,7 @@ def write_statepoint(
 
         f.create_dataset("seed", data=np.int64(seed))
         f.create_dataset("stride", data=np.uint64(152917))
-        _write_str_dataset(f, "energy_mode", "multi-group")
+        _write_str_dataset(f, "energy_mode", energy_mode)
         _write_str_dataset(f, "run_mode", run_mode)
         f.create_dataset("n_particles", data=np.int64(n_particles))
         f.create_dataset("n_batches", data=np.int32(n_batches))
@@ -153,17 +196,17 @@ def write_statepoint(
 
         # Tallies group
         tg = f.create_group("tallies")
-        tg.attrs["n_tallies"] = np.uint64(tallies_ir.n_tallies)
-        if tallies_ir.n_tallies > 0:
-            tg.attrs["ids"] = np.array([s.tally_id for s in tallies_ir.specs], dtype=np.int32)
+        tg.attrs["n_tallies"] = np.uint64(len(user_specs))
+        if user_specs:
+            tg.attrs["ids"] = np.array([s.tally_id for s in user_specs], dtype=np.int32)
 
-        # Collect all unique meshes (from tallies + entropy_mesh)
-        unique_meshes: dict[int, openmc.RegularMesh] = {}
+        # Collect all unique meshes (from user tallies + entropy_mesh)
+        unique_meshes: dict[int, openmc.MeshBase] = {}
         if model.settings.entropy_mesh is not None and isinstance(
-            model.settings.entropy_mesh, openmc.RegularMesh
+            model.settings.entropy_mesh, (openmc.RegularMesh, openmc.CylindricalMesh)
         ):
             unique_meshes[model.settings.entropy_mesh.id] = model.settings.entropy_mesh
-        for spec in tallies_ir.specs:
+        for spec in user_specs:
             for filt in spec.filters:
                 if isinstance(filt, openmc.MeshFilter):
                     unique_meshes[filt.mesh.id] = filt.mesh
@@ -173,11 +216,11 @@ def write_statepoint(
         if unique_meshes:
             mg.attrs["ids"] = np.array(list(unique_meshes.keys()), dtype=np.int32)
             for m in unique_meshes.values():
-                _write_regular_mesh(mg, m)
+                _write_mesh(mg, m)
 
         # Collect all unique filters
         unique_filters: dict[int, openmc.Filter] = {}
-        for spec in tallies_ir.specs:
+        for spec in user_specs:
             for filt in spec.filters:
                 unique_filters[filt.id] = filt
 
@@ -188,8 +231,8 @@ def write_statepoint(
             for filt in unique_filters.values():
                 _write_filter(fg, filt)
 
-        # Write individual tallies
-        for spec in tallies_ir.specs:
+        # Write individual user tallies
+        for spec in user_specs:
             sub = tg.create_group(f"tally {spec.tally_id}")
             sub.attrs["internal"] = np.int32(0)
             sub.attrs["multiply_density"] = np.int32(1)
@@ -227,7 +270,7 @@ def write_statepoint(
             sb["u"]["x"] = source_bank["ux"]
             sb["u"]["y"] = source_bank["uy"]
             sb["u"]["z"] = source_bank["uz"]
-            sb["E"] = source_bank["g"]
+            sb["E"] = source_bank["E"] if "E" in source_bank else source_bank["g"]
             sb["time"] = 0.0
             sb["wgt"] = source_bank["wgt"]
             sb["delayed_group"] = 0
