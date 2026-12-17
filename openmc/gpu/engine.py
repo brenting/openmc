@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import time
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import torch
@@ -14,10 +13,12 @@ import triton
 import openmc
 from .geometry_ir import CompiledGeometry, compile_geometry
 from .kernels import (
+    comb_fission_bank_kernel,
     find_cell_batch_kernel,
     init_box_source_kernel,
     seed_rng_kernel,
     transport_chunk_kernel,
+    transport_persistent_kernel,
 )
 from .mgxs_ir import CompiledMGXS, compile_mgxs
 from .statepoint_writer import write_statepoint
@@ -164,10 +165,14 @@ class GPUSimulation:
         particles: int | None = None,
         cwd: str | Path = ".",
         precision: str = "float64",
+        transport_mode: str = "persistent",
         steps_per_chunk: int = 32,
         block_size: int = 128,
+        blocks_per_sm: int = 4,
         sort_active: bool = False,
-        device: str = "cuda",
+        device: str | torch.device = "cuda",
+        pid_offset: int = 0,
+        source_capacity: int | None = None,
     ):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA GPU is not available; cannot run OpenMC GPU backend.")
@@ -179,6 +184,8 @@ class GPUSimulation:
             )
         if precision not in ("float64", "mixed"):
             raise ValueError(f"precision must be 'float64' or 'mixed', got '{precision}'")
+        if transport_mode not in ("persistent", "chunked"):
+            raise ValueError(f"transport_mode must be 'persistent' or 'chunked', got '{transport_mode}'")
 
         self.model = model
         self.cwd = Path(cwd)
@@ -186,12 +193,23 @@ class GPUSimulation:
         self.precision = precision
         self.use_fp64 = (precision == "float64")
         self.float_dtype = torch.float64 if self.use_fp64 else torch.float32
+        self.transport_mode = transport_mode
         self.steps_per_chunk = int(steps_per_chunk)
         self.block_size = int(block_size)
+        self.blocks_per_sm = int(blocks_per_sm)
         self.sort_active = bool(sort_active)
         self.device = torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device(f"cuda:{torch.cuda.current_device()}")
+        self.num_sms = int(torch.cuda.get_device_properties(self.device).multi_processor_count)
+        self.pid_offset = int(pid_offset)
 
         self.n_particles = int(particles if particles is not None else model.settings.particles)
+        self.source_capacity = (
+            max(self.n_particles, int(source_capacity))
+            if source_capacity is not None
+            else self.n_particles
+        )
         self.n_batches = int(model.settings.batches)
         self.run_mode = model.settings.run_mode or "eigenvalue"
         self.is_eigenvalue = (self.run_mode == "eigenvalue")
@@ -201,77 +219,100 @@ class GPUSimulation:
         self.max_particle_events = int(model.settings.max_particle_events or 1_000_000)
 
         t_init0 = time.perf_counter()
-        t_xs0 = time.perf_counter()
-        mgxs_path = _resolve_mgxs_path(model, self.cwd)
-        self.mgxs_ir: CompiledMGXS = compile_mgxs(model, mgxs_path, self.device, self.float_dtype)
-        self.time_read_xs = time.perf_counter() - t_xs0
+        with torch.cuda.device(self.device):
+            t_xs0 = time.perf_counter()
+            mgxs_path = _resolve_mgxs_path(model, self.cwd)
+            self.mgxs_ir: CompiledMGXS = compile_mgxs(model, mgxs_path, self.device, self.float_dtype)
+            self.time_read_xs = time.perf_counter() - t_xs0
 
-        self.geom_ir: CompiledGeometry = compile_geometry(
-            model.geometry, self.mgxs_ir.material_id_to_idx, self.device, self.float_dtype
-        )
-        self.tallies_ir: CompiledTallies = compile_tallies(
-            model, self.geom_ir, self.mgxs_ir, self.device, self.float_dtype
-        )
-
-        # Entropy mesh setup (if configured)
-        self.entropy_mesh_params = None
-        em = model.settings.entropy_mesh
-        if self.is_eigenvalue and em is not None and isinstance(em, openmc.RegularMesh):
-            dim = list(em.dimension)
-            ll = list(em.lower_left)
-            ur = list(em.upper_right)
-            if len(dim) == 2:
-                nx, ny, nz = int(dim[0]), int(dim[1]), 1
-                llx, lly, llz = float(ll[0]), float(ll[1]), -1e30
-                urx, ury, urz = float(ur[0]), float(ur[1]), 1e30
-                zunb = True
-            else:
-                nx, ny, nz = int(dim[0]), int(dim[1]), int(dim[2])
-                llx, lly, llz = float(ll[0]), float(ll[1]), float(ll[2])
-                urx, ury, urz = float(ur[0]), float(ur[1]), float(ur[2])
-                zunb = (nz == 1) and ((urz - llz) > 1.0e20)
-            self.entropy_mesh_params = (
-                nx, ny, nz, llx, lly, llz,
-                nx / (urx - llx), ny / (ury - lly),
-                1.0 if zunb else nz / (urz - llz),
-                zunb,
+            self.geom_ir: CompiledGeometry = compile_geometry(
+                model.geometry, self.mgxs_ir.material_id_to_idx, self.device, self.float_dtype
+            )
+            self.tallies_ir: CompiledTallies = compile_tallies(
+                model, self.geom_ir, self.mgxs_ir, self.device, self.float_dtype
             )
 
-        self._allocate_buffers(self.n_particles)
-        torch.cuda.synchronize(self.device)
+            self.entropy_mesh_params = None
+            em = model.settings.entropy_mesh
+            if self.is_eigenvalue and em is not None and isinstance(em, openmc.RegularMesh):
+                dim = list(em.dimension)
+                ll = list(em.lower_left)
+                ur = list(em.upper_right)
+                if len(dim) == 2:
+                    nx, ny, nz = int(dim[0]), int(dim[1]), 1
+                    llx, lly, llz = float(ll[0]), float(ll[1]), -1e30
+                    urx, ury, urz = float(ur[0]), float(ur[1]), 1e30
+                    zunb = True
+                else:
+                    nx, ny, nz = int(dim[0]), int(dim[1]), int(dim[2])
+                    llx, lly, llz = float(ll[0]), float(ll[1]), float(ll[2])
+                    urx, ury, urz = float(ur[0]), float(ur[1]), float(ur[2])
+                    zunb = (nz == 1) and ((urz - llz) > 1.0e20)
+                self.entropy_mesh_params = (
+                    nx, ny, nz, llx, lly, llz,
+                    nx / (urx - llx), ny / (ury - lly),
+                    1.0 if zunb else nz / (urz - llz),
+                    zunb,
+                )
+
+            self._allocate_buffers(self.source_capacity)
+            torch.cuda.synchronize(self.device)
         self.time_init = time.perf_counter() - t_init0
 
-    def _allocate_buffers(self, n_particles: int) -> None:
+    def _geom_flag_kwargs(self, include_white: bool = False) -> dict[str, bool]:
+        g = self.geom_ir
+        flags = {
+            "HAS_XPLANE": g.has_xplane,
+            "HAS_YPLANE": g.has_yplane,
+            "HAS_ZPLANE": g.has_zplane,
+            "HAS_PLANE": g.has_plane,
+            "HAS_XCYL": g.has_xcyl,
+            "HAS_YCYL": g.has_ycyl,
+            "HAS_ZCYL": g.has_zcyl,
+            "HAS_SPHERE": g.has_sphere,
+            "HAS_QUAD": g.has_quad,
+            "HAS_LATTICE": g.has_lattice,
+            "HAS_TRANSLATION": g.has_translation,
+        }
+        if include_white:
+            flags["HAS_WHITE_BC"] = g.has_white_bc
+        return flags
+
+    def _allocate_buffers(self, capacity: int) -> None:
         dev = self.device
         fd = self.float_dtype
 
         # Source bank SoA
-        self.src_rx = torch.empty(n_particles, dtype=fd, device=dev)
-        self.src_ry = torch.empty(n_particles, dtype=fd, device=dev)
-        self.src_rz = torch.empty(n_particles, dtype=fd, device=dev)
-        self.src_ux = torch.empty(n_particles, dtype=fd, device=dev)
-        self.src_uy = torch.empty(n_particles, dtype=fd, device=dev)
-        self.src_uz = torch.empty(n_particles, dtype=fd, device=dev)
-        self.src_g = torch.empty(n_particles, dtype=torch.int32, device=dev)
-        self.src_wgt = torch.empty(n_particles, dtype=fd, device=dev)
+        self.src_rx = torch.empty(capacity, dtype=fd, device=dev)
+        self.src_ry = torch.empty(capacity, dtype=fd, device=dev)
+        self.src_rz = torch.empty(capacity, dtype=fd, device=dev)
+        self.src_ux = torch.empty(capacity, dtype=fd, device=dev)
+        self.src_uy = torch.empty(capacity, dtype=fd, device=dev)
+        self.src_uz = torch.empty(capacity, dtype=fd, device=dev)
+        self.src_g = torch.empty(capacity, dtype=torch.int32, device=dev)
+        self.src_wgt = torch.empty(capacity, dtype=fd, device=dev)
+        self.rng = torch.empty(capacity, dtype=torch.uint64, device=dev)
 
-        # Active particle state SoA
-        self.rx = torch.empty(n_particles, dtype=fd, device=dev)
-        self.ry = torch.empty(n_particles, dtype=fd, device=dev)
-        self.rz = torch.empty(n_particles, dtype=fd, device=dev)
-        self.ux = torch.empty(n_particles, dtype=fd, device=dev)
-        self.uy = torch.empty(n_particles, dtype=fd, device=dev)
-        self.uz = torch.empty(n_particles, dtype=fd, device=dev)
-        self.g = torch.empty(n_particles, dtype=torch.int32, device=dev)
-        self.wgt = torch.empty(n_particles, dtype=fd, device=dev)
-        self.rng = torch.empty(n_particles, dtype=torch.uint64, device=dev)
-        self.alive = torch.empty(n_particles, dtype=torch.int8, device=dev)
-        self.last_surf = torch.empty(n_particles, dtype=torch.int32, device=dev)
-        self.n_events = torch.empty(n_particles, dtype=torch.int32, device=dev)
-        self.all_idx = torch.arange(n_particles, dtype=torch.int32, device=dev)
+        # Persistent mode work-stealing counter
+        self.work_counter = torch.zeros(1, dtype=torch.int32, device=dev)
+
+        # Active particle buffers only needed for chunked mode (saves >50% VRAM in persistent mode)
+        if self.transport_mode == "chunked":
+            self.rx = torch.empty(capacity, dtype=fd, device=dev)
+            self.ry = torch.empty(capacity, dtype=fd, device=dev)
+            self.rz = torch.empty(capacity, dtype=fd, device=dev)
+            self.ux = torch.empty(capacity, dtype=fd, device=dev)
+            self.uy = torch.empty(capacity, dtype=fd, device=dev)
+            self.uz = torch.empty(capacity, dtype=fd, device=dev)
+            self.g = torch.empty(capacity, dtype=torch.int32, device=dev)
+            self.wgt = torch.empty(capacity, dtype=fd, device=dev)
+            self.alive = torch.empty(capacity, dtype=torch.int8, device=dev)
+            self.last_surf = torch.empty(capacity, dtype=torch.int32, device=dev)
+            self.n_events = torch.empty(capacity, dtype=torch.int32, device=dev)
+            self.all_idx = torch.arange(capacity, dtype=torch.int32, device=dev)
 
         # Fission bank SoA (3x capacity matching OpenMC src/eigenvalue.cpp)
-        self.fiss_capacity = max(4096, 3 * n_particles) if self.is_eigenvalue else 1
+        self.fiss_capacity = max(4096, 3 * capacity) if self.is_eigenvalue else 1
         self.fiss_rx = torch.empty(self.fiss_capacity, dtype=fd, device=dev)
         self.fiss_ry = torch.empty(self.fiss_capacity, dtype=fd, device=dev)
         self.fiss_rz = torch.empty(self.fiss_capacity, dtype=fd, device=dev)
@@ -287,134 +328,41 @@ class GPUSimulation:
         # Diagnostics [lost_count, max_event_kills]
         self.diag = torch.zeros(2, dtype=torch.int32, device=dev)
 
-    def _seed_rng(self, generation_id: int) -> None:
+    def _seed_rng(
+        self,
+        generation_id: int,
+        n_particles: int | None = None,
+        pid_offset: int | None = None,
+    ) -> None:
         """Initialize independent per-particle 64-bit PCG seeds on GPU."""
-        grid = (triton.cdiv(self.n_particles, self.block_size),)
+        n_p = self.n_particles if n_particles is None else int(n_particles)
+        p_off = self.pid_offset if pid_offset is None else int(pid_offset)
+        grid = (triton.cdiv(n_p, self.block_size),)
         seed_rng_kernel[grid](
-            self.rng, self.n_particles, int(self.seed), int(generation_id), BLOCK=self.block_size
+            self.rng, n_p, p_off, int(self.seed), int(generation_id), BLOCK=self.block_size
         )
 
-    def _init_source(self) -> None:
+    def _init_source(
+        self,
+        n_particles: int | None = None,
+        pid_offset: int | None = None,
+    ) -> None:
+        n_p = self.n_particles if n_particles is None else int(n_particles)
+        p_off = self.pid_offset if pid_offset is None else int(pid_offset)
         ll, ur, only_fiss = _extract_box_source(self.model)
-        self._seed_rng(0)
-        g = self.geom_ir
-        m = self.mgxs_ir
-        grid = (triton.cdiv(self.n_particles, self.block_size),)
-        init_box_source_kernel[grid](
-            self.src_rx, self.src_ry, self.src_rz,
-            self.src_ux, self.src_uy, self.src_uz,
-            self.src_g, self.src_wgt, self.rng,
-            self.n_particles,
-            ll[0], ll[1], ll[2], ur[0], ur[1], ur[2],
-            1 if only_fiss else 0,
-            g.root_universe_idx,
-            g.surf_type, g.surf_bc, g.surf_albedo,
-            g.surf_c0, g.surf_c1, g.surf_c2, g.surf_c3,
-            g.cell_fill_type, g.cell_fill_idx,
-            g.cell_rpn_start, g.cell_rpn_count, g.rpn_tokens,
-            g.cell_surf_start, g.cell_surf_count, g.cell_surfs,
-            g.cell_trans_x, g.cell_trans_y, g.cell_trans_z,
-            g.univ_cell_start, g.univ_cell_count, g.univ_cells,
-            g.lat_nx, g.lat_ny, g.lat_nz, g.lat_is_3d,
-            g.lat_llx, g.lat_lly, g.lat_llz,
-            g.lat_px, g.lat_py, g.lat_pz,
-            g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
-            m.xs_fissionable, m.xs_chi_cdf,
-            N_GROUPS=m.n_groups,
-            MAX_LEVELS=g.max_coord_levels,
-            BLOCK=self.block_size,
-            USE_FP64=self.use_fp64,
-        )
-
-    def _compute_shannon_entropy(self, n_fiss: int) -> float:
-        """Compute fission source Shannon entropy H = -sum(p_i log2 p_i) on GPU."""
-        if self.entropy_mesh_params is None or n_fiss <= 0:
-            return 0.0
-        nx, ny, nz, llx, lly, llz, iwx, iwy, iwz, zunb = self.entropy_mesh_params
-        rx = self.fiss_rx[:n_fiss]
-        ry = self.fiss_ry[:n_fiss]
-        ix = torch.floor((rx - llx) * iwx).to(torch.int64)
-        iy = torch.floor((ry - lly) * iwy).to(torch.int64)
-        if zunb:
-            iz = torch.zeros_like(ix)
-        else:
-            rz = self.fiss_rz[:n_fiss]
-            iz = torch.floor((rz - llz) * iwz).to(torch.int64)
-        valid = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny) & (iz >= 0) & (iz < nz)
-        bins = iz[valid] * (nx * ny) + iy[valid] * nx + ix[valid]
-        if bins.numel() == 0:
-            return 0.0
-        counts = torch.bincount(bins, minlength=nx * ny * nz).to(torch.float64)
-        nz_counts = counts[counts > 0]
-        p = nz_counts / nz_counts.sum()
-        return float((-p * torch.log2(p)).sum().item())
-
-    def _comb_fission_bank(self, n_fiss: int, host_rng: np.random.Generator) -> None:
-        """Synchronize fission bank -> source bank using OpenMC Uniform Combing on GPU."""
-        if n_fiss <= 0:
-            raise RuntimeError("No fission sites were banked in this generation.")
-        n_avail = min(n_fiss, self.fiss_capacity)
-        teeth_distance = float(n_avail) / float(self.n_particles)
-        teeth_offset = float(host_rng.random()) * teeth_distance
-        teeth = teeth_offset + torch.arange(
-            self.n_particles, dtype=torch.float64, device=self.device
-        ) * teeth_distance
-        idx = torch.floor(teeth).to(torch.int64).clamp_(0, n_avail - 1)
-        self.src_rx.copy_(self.fiss_rx.index_select(0, idx))
-        self.src_ry.copy_(self.fiss_ry.index_select(0, idx))
-        self.src_rz.copy_(self.fiss_rz.index_select(0, idx))
-        self.src_ux.copy_(self.fiss_ux.index_select(0, idx))
-        self.src_uy.copy_(self.fiss_uy.index_select(0, idx))
-        self.src_uz.copy_(self.fiss_uz.index_select(0, idx))
-        self.src_g.copy_(self.fiss_g.index_select(0, idx))
-        self.src_wgt.copy_(self.fiss_wgt.index_select(0, idx))
-
-    def _run_generation(self, gen_idx: int, keff: float, score_tallies: bool) -> tuple[np.ndarray, int]:
-        """Run one full transport generation (event-based chunked + active compaction)."""
-        # Load source bank into active particle arrays
-        self.rx.copy_(self.src_rx)
-        self.ry.copy_(self.src_ry)
-        self.rz.copy_(self.src_rz)
-        self.ux.copy_(self.src_ux)
-        self.uy.copy_(self.src_uy)
-        self.uz.copy_(self.src_uz)
-        self.g.copy_(self.src_g)
-        self.wgt.copy_(self.src_wgt)
-        self.alive.fill_(1)
-        self.last_surf.fill_(-1)
-        self.n_events.zero_()
-        self._seed_rng(gen_idx + 1)
-
-        self.global_batch.zero_()
-        self.fiss_count.zero_()
-        if score_tallies:
-            self.tallies_ir.reset_batch()
-
-        active_idx = self.all_idx
-        g = self.geom_ir
-        m = self.mgxs_ir
-        t = self.tallies_ir
-        do_score = bool(score_tallies and t.has_any_tally)
-
-        while True:
-            n_act = int(active_idx.numel())
-            if n_act == 0:
-                break
-            grid = (triton.cdiv(n_act, self.block_size),)
-            transport_chunk_kernel[grid](
-                active_idx, n_act,
-                self.rx, self.ry, self.rz,
-                self.ux, self.uy, self.uz,
-                self.g, self.wgt, self.rng,
-                self.alive, self.last_surf, self.n_events,
-                float(keff), self.max_particle_events,
+        with torch.cuda.device(self.device):
+            self._seed_rng(0, n_particles=n_p, pid_offset=p_off)
+            g = self.geom_ir
+            m = self.mgxs_ir
+            grid = (triton.cdiv(n_p, self.block_size),)
+            init_box_source_kernel[grid](
+                self.src_rx, self.src_ry, self.src_rz,
+                self.src_ux, self.src_uy, self.src_uz,
+                self.src_g, self.src_wgt, self.rng,
+                n_p,
+                ll[0], ll[1], ll[2], ur[0], ur[1], ur[2],
+                1 if only_fiss else 0,
                 g.root_universe_idx,
-                self.global_batch,
-                self.diag,
-                self.fiss_rx, self.fiss_ry, self.fiss_rz,
-                self.fiss_ux, self.fiss_uy, self.fiss_uz,
-                self.fiss_g, self.fiss_wgt,
-                self.fiss_count, self.fiss_capacity,
                 g.surf_type, g.surf_bc, g.surf_albedo,
                 g.surf_c0, g.surf_c1, g.surf_c2, g.surf_c3,
                 g.cell_fill_type, g.cell_fill_idx,
@@ -426,46 +374,280 @@ class GPUSimulation:
                 g.lat_llx, g.lat_lly, g.lat_llz,
                 g.lat_px, g.lat_py, g.lat_pz,
                 g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
-                m.xs_total, m.xs_absorption, m.xs_fission, m.xs_nu_fission, m.xs_scatter,
-                m.xs_weight_mult, m.xs_fissionable, m.xs_scatter_cdf, m.xs_chi_cdf,
-                t.batch_buf,
-                t.tally_est, t.tally_buf_offset, t.tally_n_vals, t.tally_stripes,
-                t.tally_n_scores, t.tally_score_start, t.tally_score_codes,
-                t.tally_mesh_idx, t.tally_mesh_stride,
-                t.tally_energy_idx, t.tally_energy_stride,
-                t.tally_cell_idx, t.tally_cell_stride,
-                t.tally_mat_idx, t.tally_mat_stride,
-                t.tally_univ_idx, t.tally_univ_stride,
-                t.mesh_nx, t.mesh_ny, t.mesh_nz,
-                t.mesh_llx, t.mesh_lly, t.mesh_llz,
-                t.mesh_urx, t.mesh_ury, t.mesh_urz,
-                t.mesh_inv_wx, t.mesh_inv_wy, t.mesh_inv_wz,
-                t.mesh_z_unbounded,
-                t.energy_lut, t.cell_lut, t.mat_lut, t.univ_lut,
+                m.xs_fissionable, m.xs_chi_cdf,
                 N_GROUPS=m.n_groups,
-                N_CELLS=g.n_cells,
-                N_MATS=m.n_materials,
-                N_UNIVS=g.n_universes,
-                N_TALLIES=t.n_tallies,
                 MAX_LEVELS=g.max_coord_levels,
-                STEPS_PER_CHUNK=self.steps_per_chunk,
                 BLOCK=self.block_size,
                 USE_FP64=self.use_fp64,
-                IS_EIGENVALUE=self.is_eigenvalue,
-                SCORE_TALLIES=do_score,
-                HAS_MESH=t.has_mesh_tally,
-                HAS_COLL_TALLY=t.has_collision_tally,
-                SURVIVAL_BIASING=self.survival_biasing,
+                **self._geom_flag_kwargs(include_white=False),
             )
 
-            # Compact surviving active particle indices on GPU
-            alive_mask = self.alive.index_select(0, active_idx.to(torch.int64)) != 0
-            active_idx = active_idx[alive_mask]
-            if self.sort_active and active_idx.numel() > self.block_size:
-                groups = self.g.index_select(0, active_idx.to(torch.int64))
-                order = torch.argsort(groups)
-                active_idx = active_idx[order]
+    def _compute_entropy_counts(self, n_fiss: int) -> torch.Tensor | None:
+        """Compute local integer fission-site bincount histogram on GPU."""
+        if self.entropy_mesh_params is None:
+            return None
+        nx, ny, nz, llx, lly, llz, iwx, iwy, iwz, zunb = self.entropy_mesh_params
+        n_bins = nx * ny * nz
+        if n_fiss <= 0:
+            return torch.zeros(n_bins, dtype=torch.int64, device=self.device)
+        n_avail = min(n_fiss, self.fiss_capacity)
+        rx = self.fiss_rx[:n_avail]
+        ry = self.fiss_ry[:n_avail]
+        ix = torch.floor((rx - llx) * iwx).to(torch.int64)
+        iy = torch.floor((ry - lly) * iwy).to(torch.int64)
+        if zunb:
+            iz = torch.zeros_like(ix)
+        else:
+            rz = self.fiss_rz[:n_avail]
+            iz = torch.floor((rz - llz) * iwz).to(torch.int64)
+        valid = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny) & (iz >= 0) & (iz < nz)
+        bins = iz[valid] * (nx * ny) + iy[valid] * nx + ix[valid]
+        if bins.numel() == 0:
+            return torch.zeros(n_bins, dtype=torch.int64, device=self.device)
+        return torch.bincount(bins, minlength=n_bins)
 
+    def _compute_shannon_entropy(self, n_fiss: int) -> float:
+        """Compute fission source Shannon entropy H = -sum(p_i log2 p_i) on GPU."""
+        counts = self._compute_entropy_counts(n_fiss)
+        if counts is None:
+            return 0.0
+        nz_counts = counts[counts > 0].to(torch.float64)
+        if nz_counts.numel() == 0:
+            return 0.0
+        p = nz_counts / nz_counts.sum()
+        return float((-p * torch.log2(p)).sum().item())
+
+    def comb_slice_from_bank(
+        self,
+        n_avail: int,
+        n_dst: int,
+        teeth_offset: float,
+        teeth_distance: float,
+        global_dst_start: int,
+        bank_prefix_start: int,
+        dst_write_offset: int,
+        dst_buffers: tuple[torch.Tensor, ...] | None = None,
+    ) -> None:
+        """Comb a contiguous global tooth slice from this GPU's fission bank via 1 Triton kernel."""
+        if n_dst <= 0:
+            return
+        if dst_buffers is None:
+            dst_rx, dst_ry, dst_rz = self.src_rx, self.src_ry, self.src_rz
+            dst_ux, dst_uy, dst_uz = self.src_ux, self.src_uy, self.src_uz
+            dst_g, dst_wgt = self.src_g, self.src_wgt
+        else:
+            dst_rx, dst_ry, dst_rz, dst_ux, dst_uy, dst_uz, dst_g, dst_wgt = dst_buffers
+
+        blk = 256
+        grid = (triton.cdiv(n_dst, blk),)
+        comb_fission_bank_kernel[grid](
+            self.fiss_rx, self.fiss_ry, self.fiss_rz,
+            self.fiss_ux, self.fiss_uy, self.fiss_uz,
+            self.fiss_g, self.fiss_wgt,
+            dst_rx, dst_ry, dst_rz,
+            dst_ux, dst_uy, dst_uz,
+            dst_g, dst_wgt,
+            int(n_dst), int(n_avail),
+            float(teeth_offset), float(teeth_distance),
+            int(global_dst_start), int(bank_prefix_start), int(dst_write_offset),
+            BLOCK=blk,
+        )
+
+    def _comb_fission_bank(self, n_fiss: int, host_rng: np.random.Generator) -> None:
+        """Synchronize fission bank -> source bank using fused GPU Uniform Combing."""
+        if n_fiss <= 0:
+            raise RuntimeError("No fission sites were banked in this generation.")
+        n_avail = min(n_fiss, self.fiss_capacity)
+        teeth_distance = float(n_avail) / float(self.n_particles)
+        teeth_offset = float(host_rng.random()) * teeth_distance
+        self.comb_slice_from_bank(
+            n_avail=n_avail,
+            n_dst=self.n_particles,
+            teeth_offset=teeth_offset,
+            teeth_distance=teeth_distance,
+            global_dst_start=0,
+            bank_prefix_start=0,
+            dst_write_offset=0,
+        )
+
+    def _run_generation_async(
+        self,
+        gen_idx: int,
+        keff: float,
+        score_tallies: bool,
+        n_particles: int | None = None,
+        pid_offset: int | None = None,
+    ) -> None:
+        """Launch one full generation on self.device (no forced host sync in persistent mode)."""
+        n_p = self.n_particles if n_particles is None else int(n_particles)
+        p_off = self.pid_offset if pid_offset is None else int(pid_offset)
+        g = self.geom_ir
+        m = self.mgxs_ir
+        t = self.tallies_ir
+        do_score = bool(score_tallies and t.has_any_tally)
+
+        with torch.cuda.device(self.device):
+            self.global_batch.zero_()
+            self.fiss_count.zero_()
+            if score_tallies:
+                self.tallies_ir.reset_batch()
+
+            if self.transport_mode == "persistent":
+                self.work_counter.zero_()
+                n_blocks = min(
+                    triton.cdiv(n_p, self.block_size),
+                    max(1, self.num_sms * self.blocks_per_sm),
+                )
+                refill_thresh = max(1, self.block_size // 4)
+                transport_persistent_kernel[(n_blocks,)](
+                    self.work_counter, n_p, p_off, int(self.seed), int(gen_idx + 1),
+                    self.src_rx, self.src_ry, self.src_rz,
+                    self.src_ux, self.src_uy, self.src_uz,
+                    self.src_g, self.src_wgt,
+                    float(keff), self.max_particle_events,
+                    g.root_universe_idx,
+                    self.global_batch,
+                    self.diag,
+                    self.fiss_rx, self.fiss_ry, self.fiss_rz,
+                    self.fiss_ux, self.fiss_uy, self.fiss_uz,
+                    self.fiss_g, self.fiss_wgt,
+                    self.fiss_count, self.fiss_capacity,
+                    g.surf_type, g.surf_bc, g.surf_albedo,
+                    g.surf_c0, g.surf_c1, g.surf_c2, g.surf_c3,
+                    g.cell_fill_type, g.cell_fill_idx,
+                    g.cell_rpn_start, g.cell_rpn_count, g.rpn_tokens,
+                    g.cell_surf_start, g.cell_surf_count, g.cell_surfs,
+                    g.cell_trans_x, g.cell_trans_y, g.cell_trans_z,
+                    g.univ_cell_start, g.univ_cell_count, g.univ_cells,
+                    g.lat_nx, g.lat_ny, g.lat_nz, g.lat_is_3d,
+                    g.lat_llx, g.lat_lly, g.lat_llz,
+                    g.lat_px, g.lat_py, g.lat_pz,
+                    g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
+                    m.xs_total, m.xs_absorption, m.xs_fission, m.xs_nu_fission, m.xs_scatter,
+                    m.xs_weight_mult, m.xs_scatter_cdf, m.xs_chi_cdf,
+                    m.xs_inv_total, m.xs_inv_total64, m.xs_kcol_ratio, m.xs_kabs_ratio, m.xs_abs_prob,
+                    t.batch_buf,
+                    t.tally_est, t.tally_buf_offset, t.tally_n_vals, t.tally_stripes,
+                    t.tally_n_scores, t.tally_score_start, t.tally_score_codes,
+                    t.tally_mesh_idx, t.tally_mesh_stride,
+                    t.tally_energy_idx, t.tally_energy_stride,
+                    t.tally_cell_idx, t.tally_cell_stride,
+                    t.tally_mat_idx, t.tally_mat_stride,
+                    t.tally_univ_idx, t.tally_univ_stride,
+                    t.mesh_nx, t.mesh_ny, t.mesh_nz,
+                    t.mesh_llx, t.mesh_lly, t.mesh_llz,
+                    t.mesh_urx, t.mesh_ury, t.mesh_urz,
+                    t.mesh_wx, t.mesh_wy, t.mesh_wz,
+                    t.mesh_inv_wx, t.mesh_inv_wy, t.mesh_inv_wz,
+                    t.mesh_z_unbounded,
+                    t.energy_lut, t.cell_lut, t.mat_lut, t.univ_lut,
+                    N_GROUPS=m.n_groups,
+                    N_CELLS=g.n_cells,
+                    N_MATS=m.n_materials,
+                    N_UNIVS=g.n_universes,
+                    N_TALLIES=t.n_tallies,
+                    MAX_LEVELS=g.max_coord_levels,
+                    BLOCK=self.block_size,
+                    REFILL_THRESH=refill_thresh,
+                    USE_FP64=self.use_fp64,
+                    IS_EIGENVALUE=self.is_eigenvalue,
+                    SCORE_TALLIES=do_score,
+                    HAS_MESH=t.has_mesh_tally,
+                    HAS_COLL_TALLY=t.has_collision_tally,
+                    SURVIVAL_BIASING=self.survival_biasing,
+                    **self._geom_flag_kwargs(include_white=True),
+                )
+            else:
+                # Chunked mode with explicit compaction & optional group sorting
+                self.rx[:n_p].copy_(self.src_rx[:n_p])
+                self.ry[:n_p].copy_(self.src_ry[:n_p])
+                self.rz[:n_p].copy_(self.src_rz[:n_p])
+                self.ux[:n_p].copy_(self.src_ux[:n_p])
+                self.uy[:n_p].copy_(self.src_uy[:n_p])
+                self.uz[:n_p].copy_(self.src_uz[:n_p])
+                self.g[:n_p].copy_(self.src_g[:n_p])
+                self.wgt[:n_p].copy_(self.src_wgt[:n_p])
+                self.alive[:n_p].fill_(1)
+                self.last_surf[:n_p].fill_(-1)
+                self.n_events[:n_p].zero_()
+                self._seed_rng(gen_idx + 1, n_particles=n_p, pid_offset=p_off)
+
+                active_idx = self.all_idx[:n_p]
+                while True:
+                    n_act = int(active_idx.numel())
+                    if n_act == 0:
+                        break
+                    grid = (triton.cdiv(n_act, self.block_size),)
+                    transport_chunk_kernel[grid](
+                        active_idx, n_act,
+                        self.rx, self.ry, self.rz,
+                        self.ux, self.uy, self.uz,
+                        self.g, self.wgt, self.rng,
+                        self.alive, self.last_surf, self.n_events,
+                        float(keff), self.max_particle_events,
+                        g.root_universe_idx,
+                        self.global_batch,
+                        self.diag,
+                        self.fiss_rx, self.fiss_ry, self.fiss_rz,
+                        self.fiss_ux, self.fiss_uy, self.fiss_uz,
+                        self.fiss_g, self.fiss_wgt,
+                        self.fiss_count, self.fiss_capacity,
+                        g.surf_type, g.surf_bc, g.surf_albedo,
+                        g.surf_c0, g.surf_c1, g.surf_c2, g.surf_c3,
+                        g.cell_fill_type, g.cell_fill_idx,
+                        g.cell_rpn_start, g.cell_rpn_count, g.rpn_tokens,
+                        g.cell_surf_start, g.cell_surf_count, g.cell_surfs,
+                        g.cell_trans_x, g.cell_trans_y, g.cell_trans_z,
+                        g.univ_cell_start, g.univ_cell_count, g.univ_cells,
+                        g.lat_nx, g.lat_ny, g.lat_nz, g.lat_is_3d,
+                        g.lat_llx, g.lat_lly, g.lat_llz,
+                        g.lat_px, g.lat_py, g.lat_pz,
+                        g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
+                        m.xs_total, m.xs_absorption, m.xs_fission, m.xs_nu_fission, m.xs_scatter,
+                        m.xs_weight_mult, m.xs_scatter_cdf, m.xs_chi_cdf,
+                        m.xs_inv_total, m.xs_inv_total64, m.xs_kcol_ratio, m.xs_kabs_ratio, m.xs_abs_prob,
+                        t.batch_buf,
+                        t.tally_est, t.tally_buf_offset, t.tally_n_vals, t.tally_stripes,
+                        t.tally_n_scores, t.tally_score_start, t.tally_score_codes,
+                        t.tally_mesh_idx, t.tally_mesh_stride,
+                        t.tally_energy_idx, t.tally_energy_stride,
+                        t.tally_cell_idx, t.tally_cell_stride,
+                        t.tally_mat_idx, t.tally_mat_stride,
+                        t.tally_univ_idx, t.tally_univ_stride,
+                        t.mesh_nx, t.mesh_ny, t.mesh_nz,
+                        t.mesh_llx, t.mesh_lly, t.mesh_llz,
+                        t.mesh_urx, t.mesh_ury, t.mesh_urz,
+                        t.mesh_wx, t.mesh_wy, t.mesh_wz,
+                        t.mesh_inv_wx, t.mesh_inv_wy, t.mesh_inv_wz,
+                        t.mesh_z_unbounded,
+                        t.energy_lut, t.cell_lut, t.mat_lut, t.univ_lut,
+                        N_GROUPS=m.n_groups,
+                        N_CELLS=g.n_cells,
+                        N_MATS=m.n_materials,
+                        N_UNIVS=g.n_universes,
+                        N_TALLIES=t.n_tallies,
+                        MAX_LEVELS=g.max_coord_levels,
+                        STEPS_PER_CHUNK=self.steps_per_chunk,
+                        BLOCK=self.block_size,
+                        USE_FP64=self.use_fp64,
+                        IS_EIGENVALUE=self.is_eigenvalue,
+                        SCORE_TALLIES=do_score,
+                        HAS_MESH=t.has_mesh_tally,
+                        HAS_COLL_TALLY=t.has_collision_tally,
+                        SURVIVAL_BIASING=self.survival_biasing,
+                        **self._geom_flag_kwargs(include_white=True),
+                    )
+
+                    alive_mask = self.alive.index_select(0, active_idx.to(torch.int64)) != 0
+                    active_idx = active_idx[alive_mask]
+                    if self.sort_active and active_idx.numel() > self.block_size:
+                        groups = self.g.index_select(0, active_idx.to(torch.int64))
+                        order = torch.argsort(groups)
+                        active_idx = active_idx[order]
+
+    def _run_generation(self, gen_idx: int, keff: float, score_tallies: bool) -> tuple[np.ndarray, int]:
+        """Run one full transport generation and return (normalized global_batch, n_fiss)."""
+        self._run_generation_async(gen_idx, keff, score_tallies)
         gt_vals = (self.global_batch / float(self.n_particles)).detach().cpu().numpy()
         n_fiss = int(self.fiss_count.item()) if self.is_eigenvalue else 0
         return gt_vals, n_fiss
@@ -482,39 +664,41 @@ class GPUSimulation:
 
         fd = self.float_dtype
         dev = self.device
-        rx = torch.as_tensor(np.ascontiguousarray(pts[:, 0]), dtype=fd, device=dev)
-        ry = torch.as_tensor(np.ascontiguousarray(pts[:, 1]), dtype=fd, device=dev)
-        rz = torch.as_tensor(np.ascontiguousarray(pts[:, 2]), dtype=fd, device=dev)
-        ux = torch.as_tensor(np.ascontiguousarray(dirs[:, 0]), dtype=fd, device=dev)
-        uy = torch.as_tensor(np.ascontiguousarray(dirs[:, 1]), dtype=fd, device=dev)
-        uz = torch.as_tensor(np.ascontiguousarray(dirs[:, 2]), dtype=fd, device=dev)
+        with torch.cuda.device(dev):
+            rx = torch.as_tensor(np.ascontiguousarray(pts[:, 0]), dtype=fd, device=dev)
+            ry = torch.as_tensor(np.ascontiguousarray(pts[:, 1]), dtype=fd, device=dev)
+            rz = torch.as_tensor(np.ascontiguousarray(pts[:, 2]), dtype=fd, device=dev)
+            ux = torch.as_tensor(np.ascontiguousarray(dirs[:, 0]), dtype=fd, device=dev)
+            uy = torch.as_tensor(np.ascontiguousarray(dirs[:, 1]), dtype=fd, device=dev)
+            uz = torch.as_tensor(np.ascontiguousarray(dirs[:, 2]), dtype=fd, device=dev)
 
-        out_cell = torch.empty(n, dtype=torch.int32, device=dev)
-        out_mat = torch.empty(n, dtype=torch.int32, device=dev)
-        out_found = torch.empty(n, dtype=torch.int32, device=dev)
+            out_cell = torch.empty(n, dtype=torch.int32, device=dev)
+            out_mat = torch.empty(n, dtype=torch.int32, device=dev)
+            out_found = torch.empty(n, dtype=torch.int32, device=dev)
 
-        g = self.geom_ir
-        grid = (triton.cdiv(n, self.block_size),)
-        find_cell_batch_kernel[grid](
-            rx, ry, rz, ux, uy, uz,
-            out_cell, out_mat, out_found,
-            n, g.root_universe_idx,
-            g.surf_type, g.surf_bc, g.surf_albedo,
-            g.surf_c0, g.surf_c1, g.surf_c2, g.surf_c3,
-            g.cell_fill_type, g.cell_fill_idx,
-            g.cell_rpn_start, g.cell_rpn_count, g.rpn_tokens,
-            g.cell_surf_start, g.cell_surf_count, g.cell_surfs,
-            g.cell_trans_x, g.cell_trans_y, g.cell_trans_z,
-            g.univ_cell_start, g.univ_cell_count, g.univ_cells,
-            g.lat_nx, g.lat_ny, g.lat_nz, g.lat_is_3d,
-            g.lat_llx, g.lat_lly, g.lat_llz,
-            g.lat_px, g.lat_py, g.lat_pz,
-            g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
-            MAX_LEVELS=g.max_coord_levels,
-            BLOCK=self.block_size,
-            USE_FP64=self.use_fp64,
-        )
-        torch.cuda.synchronize(dev)
+            g = self.geom_ir
+            grid = (triton.cdiv(n, self.block_size),)
+            find_cell_batch_kernel[grid](
+                rx, ry, rz, ux, uy, uz,
+                out_cell, out_mat, out_found,
+                n, g.root_universe_idx,
+                g.surf_type, g.surf_bc, g.surf_albedo,
+                g.surf_c0, g.surf_c1, g.surf_c2, g.surf_c3,
+                g.cell_fill_type, g.cell_fill_idx,
+                g.cell_rpn_start, g.cell_rpn_count, g.rpn_tokens,
+                g.cell_surf_start, g.cell_surf_count, g.cell_surfs,
+                g.cell_trans_x, g.cell_trans_y, g.cell_trans_z,
+                g.univ_cell_start, g.univ_cell_count, g.univ_cells,
+                g.lat_nx, g.lat_ny, g.lat_nz, g.lat_is_3d,
+                g.lat_llx, g.lat_lly, g.lat_llz,
+                g.lat_px, g.lat_py, g.lat_pz,
+                g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
+                MAX_LEVELS=g.max_coord_levels,
+                BLOCK=self.block_size,
+                USE_FP64=self.use_fp64,
+                **self._geom_flag_kwargs(include_white=False),
+            )
+            torch.cuda.synchronize(dev)
 
         idx_to_cell_id = {v: k for k, v in g.cell_id_to_idx.items()}
         idx_to_mat_id = {v: k for k, v in self.mgxs_ir.material_id_to_idx.items()}
@@ -528,15 +712,21 @@ class GPUSimulation:
         return c_ids, m_ids, f_arr
 
     def warmup_kernels(self) -> float:
-        """Trigger Triton JIT compilation for both inactive and active kernels."""
+        """Trigger Triton JIT compilation for both inactive and active kernels (using tiny particle count)."""
         t0 = time.perf_counter()
-        self._init_source()
-        self._run_generation(0, 1.0, score_tallies=False)
-        if self.tallies_ir.has_any_tally:
-            self._run_generation(0, 1.0, score_tallies=True)
-            self.tallies_ir.reset_batch()
-        self.diag.zero_()
-        torch.cuda.synchronize(self.device)
+        warm_n = min(self.n_particles, max(self.block_size * 4, 512))
+        with torch.cuda.device(self.device):
+            self._init_source(n_particles=warm_n)
+            self._run_generation_async(0, 1.0, score_tallies=False, n_particles=warm_n)
+            if self.tallies_ir.has_any_tally:
+                self._run_generation_async(0, 1.0, score_tallies=True, n_particles=warm_n)
+                self.tallies_ir.reset_batch()
+            if self.is_eigenvalue:
+                n_f = int(self.fiss_count.item())
+                if n_f > 0:
+                    self.comb_slice_from_bank(min(n_f, self.fiss_capacity), warm_n, 0.0, float(n_f) / warm_n, 0, 0, 0)
+            self.diag.zero_()
+            torch.cuda.synchronize(self.device)
         return time.perf_counter() - t0
 
     def run(self, output: bool = True, warmup: bool = False) -> Path:
@@ -545,7 +735,6 @@ class GPUSimulation:
         if warmup:
             warmup_time = self.warmup_kernels()
 
-        # Reset accumulators & diagnostics cleanly
         self.diag.zero_()
         for spec in self.tallies_ir.specs:
             spec.sum_buf.zero_()
@@ -555,7 +744,6 @@ class GPUSimulation:
         torch.cuda.synchronize(self.device)
         t_total0 = time.perf_counter()
 
-        # Initialize initial source
         self._init_source()
         torch.cuda.synchronize(self.device)
 
@@ -565,7 +753,6 @@ class GPUSimulation:
         k_gen_list: list[float] = []
         entropy_list: list[float] = []
 
-        # global_tallies[:, 0]=last, [:, 1]=sum, [:, 2]=sum_sq
         gt_last = np.zeros(4, dtype=np.float64)
         gt_sum = np.zeros(4, dtype=np.float64)
         gt_sum_sq = np.zeros(4, dtype=np.float64)
@@ -582,9 +769,14 @@ class GPUSimulation:
 
         if output:
             dev_name = torch.cuda.get_device_name(self.device)
+            mode_info = (
+                f"Mode: persistent ({self.num_sms * self.blocks_per_sm} blks)"
+                if self.transport_mode == "persistent"
+                else f"Mode: chunked (chunk={self.steps_per_chunk})"
+            )
             print(
                 f" OpenMC GPU Backend (PyTorch+Triton) | Device: {dev_name} | "
-                f"Precision: {self.precision} | Chunk: {self.steps_per_chunk} | Block: {self.block_size}"
+                f"Precision: {self.precision} | {mode_info} | Block: {self.block_size}"
             )
             if self.is_eigenvalue:
                 print(" ====================>     K EIGENVALUE SIMULATION (GPU)     <====================")
@@ -596,7 +788,6 @@ class GPUSimulation:
             torch.cuda.synchronize(self.device)
             tb0 = time.perf_counter()
 
-            # Transport
             tt0 = time.perf_counter()
             gt_vals, n_fiss = self._run_generation(b - 1, keff, score_tallies=is_active)
             torch.cuda.synchronize(self.device)
@@ -608,7 +799,6 @@ class GPUSimulation:
             if self.is_eigenvalue:
                 k_gen_list.append(k_tl)
 
-                # Entropy + fission bank combing
                 tbank0 = time.perf_counter()
                 if self.entropy_mesh_params is not None:
                     H = self._compute_shannon_entropy(n_fiss)
@@ -658,12 +848,10 @@ class GPUSimulation:
                 else:
                     print(f"     {b:4d}/1    {k_tl:7.5f}   {H:8.5f}")
 
-        # Diagnostics
         diag_cpu = self.diag.detach().cpu().numpy()
         self.lost_particles = int(diag_cpu[0])
         self.max_event_kills = int(diag_cpu[1])
 
-        # Compute combined k-effective
         if self.is_eigenvalue:
             k_tl_mean = gt_sum[2] / max(1, n_realizations)
             if n_realizations > 1:
@@ -682,19 +870,19 @@ class GPUSimulation:
 
         global_tallies = np.stack([gt_last, gt_sum, gt_sum_sq], axis=1)
 
-        # Write OpenMC-compatible statepoint
         tsp0 = time.perf_counter()
         sp_path = self.cwd / f"statepoint.{self.n_batches}.h5"
         time_sim = time_inactive + time_active
+        n_p = self.n_particles
         source_bank = {
-            "rx": self.src_rx.detach().cpu().numpy(),
-            "ry": self.src_ry.detach().cpu().numpy(),
-            "rz": self.src_rz.detach().cpu().numpy(),
-            "ux": self.src_ux.detach().cpu().numpy(),
-            "uy": self.src_uy.detach().cpu().numpy(),
-            "uz": self.src_uz.detach().cpu().numpy(),
-            "g": self.src_g.detach().cpu().numpy(),
-            "wgt": self.src_wgt.detach().cpu().numpy(),
+            "rx": self.src_rx[:n_p].detach().cpu().numpy(),
+            "ry": self.src_ry[:n_p].detach().cpu().numpy(),
+            "rz": self.src_rz[:n_p].detach().cpu().numpy(),
+            "ux": self.src_ux[:n_p].detach().cpu().numpy(),
+            "uy": self.src_uy[:n_p].detach().cpu().numpy(),
+            "uz": self.src_uz[:n_p].detach().cpu().numpy(),
+            "g": self.src_g[:n_p].detach().cpu().numpy(),
+            "wgt": self.src_wgt[:n_p].detach().cpu().numpy(),
         }
         runtime_dict = {
             "total initialization": self.time_init,
@@ -732,7 +920,9 @@ class GPUSimulation:
             source_bank=source_bank,
             gpu_metadata={
                 "device": torch.cuda.get_device_name(self.device),
+                "num_gpus": 1,
                 "precision": self.precision,
+                "transport_mode": self.transport_mode,
                 "steps_per_chunk": self.steps_per_chunk,
                 "block_size": self.block_size,
                 "lost_particles": self.lost_particles,

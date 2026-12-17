@@ -36,6 +36,13 @@ class CompiledMGXS:
     xs_scatter_cdf: torch.Tensor
     xs_chi_cdf: torch.Tensor
 
+    # Precomputed division-free reciprocals & collision ratios
+    xs_inv_total: torch.Tensor    # float_dtype [M, G]: 1 / sig_t
+    xs_inv_total64: torch.Tensor  # float64 [M, G]: 1 / sig_t (collision estimator)
+    xs_kcol_ratio: torch.Tensor   # float64 [M, G]: sig_nf / sig_t
+    xs_kabs_ratio: torch.Tensor   # float64 [M, G]: sig_nf / sig_a
+    xs_abs_prob: torch.Tensor     # float64 [M, G]: sig_a / sig_t
+
 
 def _select_temp_group(mat_group: h5py.Group, target_temp_k: float) -> h5py.Group:
     """Select the nearest temperature group inside an MGXS HDF5 dataset."""
@@ -235,6 +242,14 @@ def compile_mgxs(
     def _tf(arr):
         return torch.as_tensor(np.ascontiguousarray(arr), dtype=float_dtype, device=device)
 
+    def _tf64(arr):
+        return torch.as_tensor(np.ascontiguousarray(arr), dtype=torch.float64, device=device)
+
+    xs_inv_total = np.where(xs_total > 0.0, 1.0 / np.where(xs_total > 0.0, xs_total, 1.0), 0.0)
+    xs_kcol_ratio = np.where(xs_total > 0.0, xs_nufiss / np.where(xs_total > 0.0, xs_total, 1.0), 0.0)
+    xs_kabs_ratio = np.where(xs_abs > 0.0, xs_nufiss / np.where(xs_abs > 0.0, xs_abs, 1.0), 0.0)
+    xs_abs_prob = np.where(xs_total > 0.0, xs_abs / np.where(xs_total > 0.0, xs_total, 1.0), 0.0)
+
     return CompiledMGXS(
         n_materials=n_mats,
         n_groups=n_groups,
@@ -250,4 +265,9 @@ def compile_mgxs(
         xs_fissionable=torch.as_tensor(xs_fissionable, dtype=torch.int32, device=device),
         xs_scatter_cdf=_tf(xs_scatt_cdf),
         xs_chi_cdf=_tf(xs_chi_cdf),
+        xs_inv_total=_tf(xs_inv_total),
+        xs_inv_total64=_tf64(xs_inv_total),
+        xs_kcol_ratio=_tf64(xs_kcol_ratio),
+        xs_kabs_ratio=_tf64(xs_kabs_ratio),
+        xs_abs_prob=_tf64(xs_abs_prob),
     )

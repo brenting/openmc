@@ -138,6 +138,9 @@ class CompiledTallies:
     mesh_urx: torch.Tensor
     mesh_ury: torch.Tensor
     mesh_urz: torch.Tensor
+    mesh_wx: torch.Tensor
+    mesh_wy: torch.Tensor
+    mesh_wz: torch.Tensor
     mesh_inv_wx: torch.Tensor
     mesh_inv_wy: torch.Tensor
     mesh_inv_wz: torch.Tensor
@@ -353,7 +356,10 @@ def compile_tallies(
                 )
 
         n_vals_this = n_filter_bins * n_score_bins
-        n_stripes = 64 if n_vals_this <= 512 else 1
+        props = torch.cuda.get_device_properties(device)
+        target_stripes = 1 << max(6, (2 * props.multi_processor_count - 1).bit_length())
+        target_stripes = min(512, target_stripes)
+        n_stripes = target_stripes if n_vals_this <= 512 else 1
 
         spec = CompiledTallySpec(
             tally_id=int(tally.id),
@@ -438,6 +444,9 @@ def compile_tallies(
     m_urx = np.ones(m_alloc, dtype=np.float64)
     m_ury = np.ones(m_alloc, dtype=np.float64)
     m_urz = np.ones(m_alloc, dtype=np.float64)
+    m_wx = np.ones(m_alloc, dtype=np.float64)
+    m_wy = np.ones(m_alloc, dtype=np.float64)
+    m_wz = np.ones(m_alloc, dtype=np.float64)
     m_iwx = np.ones(m_alloc, dtype=np.float64)
     m_iwy = np.ones(m_alloc, dtype=np.float64)
     m_iwz = np.ones(m_alloc, dtype=np.float64)
@@ -447,6 +456,7 @@ def compile_tallies(
         m_nx[i], m_ny[i], m_nz[i] = cm.nx, cm.ny, cm.nz
         m_llx[i], m_lly[i], m_llz[i] = cm.llx, cm.lly, cm.llz
         m_urx[i], m_ury[i], m_urz[i] = cm.urx, cm.ury, cm.urz
+        m_wx[i], m_wy[i], m_wz[i] = cm.wx, cm.wy, cm.wz
         m_iwx[i], m_iwy[i], m_iwz[i] = 1.0 / cm.wx, 1.0 / cm.wy, 1.0 / cm.wz
         m_zunb[i] = 1 if cm.z_unbounded else 0
 
@@ -492,6 +502,9 @@ def compile_tallies(
         mesh_urx=_tf(m_urx),
         mesh_ury=_tf(m_ury),
         mesh_urz=_tf(m_urz),
+        mesh_wx=_tf(m_wx),
+        mesh_wy=_tf(m_wy),
+        mesh_wz=_tf(m_wz),
         mesh_inv_wx=_tf(m_iwx),
         mesh_inv_wy=_tf(m_iwy),
         mesh_inv_wz=_tf(m_iwz),

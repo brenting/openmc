@@ -102,6 +102,20 @@ class CompiledGeometry:
     lat_univ_offset: torch.Tensor
     lat_univs: torch.Tensor
 
+    # Compile-time feature flags for Triton dead-code elimination
+    has_xplane: bool = True
+    has_yplane: bool = True
+    has_zplane: bool = False
+    has_plane: bool = False
+    has_xcyl: bool = False
+    has_ycyl: bool = False
+    has_zcyl: bool = False
+    has_sphere: bool = False
+    has_quad: bool = False
+    has_white_bc: bool = False
+    has_lattice: bool = False
+    has_translation: bool = False
+
 
 def _region_to_rpn(region, surf_id_to_idx: dict[int, int], tokens: list[int], surfs_seen: set[int]):
     """Convert an OpenMC Region AST into postfix RPN integer tokens."""
@@ -393,6 +407,19 @@ def compile_geometry(
     def _tf(arr):
         return torch.as_tensor(arr, dtype=float_dtype, device=device)
 
+    has_xplane = bool(n_surf > 0 and np.any(s_type[:n_surf] == SURF_XPLANE))
+    has_yplane = bool(n_surf > 0 and np.any(s_type[:n_surf] == SURF_YPLANE))
+    has_zplane = bool(n_surf > 0 and np.any(s_type[:n_surf] == SURF_ZPLANE))
+    has_plane = bool(n_surf > 0 and np.any(s_type[:n_surf] == SURF_PLANE))
+    has_xcyl = bool(n_surf > 0 and np.any(s_type[:n_surf] == SURF_XCYL))
+    has_ycyl = bool(n_surf > 0 and np.any(s_type[:n_surf] == SURF_YCYL))
+    has_zcyl = bool(n_surf > 0 and np.any(s_type[:n_surf] == SURF_ZCYL))
+    has_sphere = bool(n_surf > 0 and np.any(s_type[:n_surf] == SURF_SPHERE))
+    has_quad = has_xcyl or has_ycyl or has_zcyl or has_sphere
+    has_white_bc = bool(n_surf > 0 and np.any(s_bc[:n_surf] == BC_WHITE))
+    has_lattice = n_lat > 0
+    has_translation = bool(np.any(c_tx != 0.0) or np.any(c_ty != 0.0) or np.any(c_tz != 0.0))
+
     return CompiledGeometry(
         surface_id_to_idx=surf_id_to_idx,
         cell_id_to_idx=cell_id_to_idx,
@@ -440,4 +467,16 @@ def compile_geometry(
         lat_outer_univ=_ti(l_outer),
         lat_univ_offset=_ti(l_offset),
         lat_univs=_ti(np.array(l_univs_list, dtype=np.int32)),
+        has_xplane=has_xplane,
+        has_yplane=has_yplane,
+        has_zplane=has_zplane,
+        has_plane=has_plane,
+        has_xcyl=has_xcyl,
+        has_ycyl=has_ycyl,
+        has_zcyl=has_zcyl,
+        has_sphere=has_sphere,
+        has_quad=has_quad,
+        has_white_bc=has_white_bc,
+        has_lattice=has_lattice,
+        has_translation=has_translation,
     )
