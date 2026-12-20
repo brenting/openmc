@@ -120,6 +120,10 @@ def _write_filter(filters_group: h5py.Group, filt: openmc.Filter) -> None:
         _write_str_dataset(fg, "type", "universe")
         fg.create_dataset("n_bins", data=np.int32(filt.num_bins))
         fg.create_dataset("bins", data=np.asarray(filt.bins, dtype=np.int32))
+    elif isinstance(filt, openmc.SurfaceFilter):
+        _write_str_dataset(fg, "type", "surface")
+        fg.create_dataset("n_bins", data=np.int32(filt.num_bins))
+        fg.create_dataset("bins", data=np.asarray(filt.bins, dtype=np.int32))
     else:
         raise NotImplementedError(f"Statepoint writer does not support filter {type(filt)}")
 

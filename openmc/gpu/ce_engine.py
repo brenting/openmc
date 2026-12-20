@@ -248,6 +248,9 @@ class CEGPUSimulation:
         self.run_mode = model.settings.run_mode or "eigenvalue"
         self.is_eigenvalue = self.run_mode == "eigenvalue"
         self.n_inactive = int(model.settings.inactive) if self.is_eigenvalue else 0
+        self.gen_per_batch = (
+            int(model.settings.generations_per_batch or 1) if self.is_eigenvalue else 1
+        )
         self.seed = int(model.settings.seed if model.settings.seed is not None else 1)
         self.survival_biasing = bool(model.settings.survival_biasing)
         self.create_fission_fixed = bool(getattr(model.settings, "create_fission_neutrons", True))
@@ -258,8 +261,18 @@ class CEGPUSimulation:
         self.wgt_survive = float(cutoff_cfg.get("weight_avg", 1.0))
 
         t_init0 = time.perf_counter()
+        all_t_scores: set[str] = set()
+        for t_obj in getattr(model, "tallies", []) or []:
+            all_t_scores.update(getattr(t_obj, "scores", []) or [])
+        need_hl = "heating-local" in all_t_scores
+        need_kf = "kappa-fission" in all_t_scores
         with torch.cuda.device(self.device):
-            self.xs_ir: CompiledCEXS = compile_ce_xs(model, self.device)
+            self.xs_ir: CompiledCEXS = compile_ce_xs(
+                model,
+                self.device,
+                need_heating_local=need_hl,
+                need_kappa_fission=need_kf,
+            )
             self.geom_ir: CompiledGeometry = compile_geometry(
                 model.geometry, self.xs_ir.material_id_to_idx, self.device, torch.float64
             )
@@ -287,7 +300,7 @@ class CEGPUSimulation:
             "p_rx", "p_ry", "p_rz", "p_ux", "p_uy", "p_uz",
             "p_E", "p_wgt", "p_rng", "p_urr_seed",
             "p_last_surf", "p_events", "p_state", "p_cell", "p_mat", "p_univ",
-            "p_sig_t", "p_sig_abs", "p_sig_fiss", "p_sig_nuf",
+            "p_sig_t", "p_sig_abs", "p_sig_fiss", "p_sig_nuf", "p_sig_hl", "p_sig_kf",
         ):
             if hasattr(self, attr):
                 setattr(self, attr, None)
@@ -312,6 +325,8 @@ class CEGPUSimulation:
         self.p_sig_abs = torch.empty(cap, dtype=torch.float64, device=dev)
         self.p_sig_fiss = torch.empty(cap, dtype=torch.float64, device=dev)
         self.p_sig_nuf = torch.empty(cap, dtype=torch.float64, device=dev)
+        self.p_sig_hl = torch.empty(cap if self.xs_ir.has_heating_local else 1, dtype=torch.float64, device=dev)
+        self.p_sig_kf = torch.empty(cap if self.xs_ir.has_kappa_fission else 1, dtype=torch.float64, device=dev)
 
     def _alloc_sec_bank(self, cap: int) -> None:
         dev = self.device
@@ -518,13 +533,15 @@ class CEGPUSimulation:
         self.work_counter.zero_()
         n_blocks = min(triton.cdiv(n_cur, self.block_size), self.num_sms * self.blocks_per_sm)
         refill_thresh = max(1, self.block_size // 2)
+        keff_hl = float(k_eff) if self.is_eigenvalue else 1.0
+        score_tallies_i = 1 if score_tallies else 0
 
         ce_transport_persistent_kernel[(n_blocks,)](
             self.work_counter, n_cur,
             wave_rx, wave_ry, wave_rz,
             wave_ux, wave_uy, wave_uz,
             wave_E, wave_wgt, wave_rng, wave_last_surf,
-            g.root_universe_idx, g.n_cells, xs.n_materials, g.n_universes,
+            g.root_universe_idx, g.n_cells, xs.n_materials, g.n_universes, max(1, g.n_surfaces),
             g.surf_type, g.surf_bc, g.surf_albedo,
             g.surf_c0, g.surf_c1, g.surf_c2, g.surf_c3,
             g.cell_fill_type, g.cell_fill_idx,
@@ -537,10 +554,12 @@ class CEGPUSimulation:
             g.lat_px, g.lat_py, g.lat_pz,
             g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
             g.surf_nb_start, g.surf_nb_count, g.surf_nb_cells, g.surf_nb_univs,
+            keff_hl, score_tallies_i,
             xs.mat_has_macro, xs.mat_e_start, xs.mat_e_count,
             xs.mat_log_e_min, xs.mat_inv_dlog_e, xs.mat_hash_table,
             xs.mat_urr_emin, xs.mat_urr_emax,
             xs.mat_e_grid, xs.mat_xs_total, xs.mat_xs_absorption, xs.mat_xs_fission, xs.mat_xs_nu_fission,
+            xs.mat_xs_kappa_fission, xs.mat_xs_hl_901, xs.mat_xs_hl_kfiss,
             xs.mat_nuc_start, xs.mat_nuc_count, xs.mat_kT,
             xs.mat_nuc_idx, xs.mat_nuc_density, xs.mat_nuc_sab_idx, xs.mat_nuc_sab_frac,
             xs.nuc_awr, xs.nuc_kT, xs.nuc_fissionable,
@@ -549,6 +568,7 @@ class CEGPUSimulation:
             xs.nuc_elastic_angle, xs.nuc_rx_start, xs.nuc_rx_count,
             xs.nuc_fiss_rx_start, xs.nuc_fiss_rx_count,
             xs.e_grid, xs.xs_total, xs.xs_elastic, xs.xs_absorption, xs.xs_fission, xs.xs_nu_fission,
+            xs.nuc_fiss_q, xs.xs_hl_901, xs.xs_hl_qfiss,
             xs.rx_cm, xs.rx_thresh_idx, xs.rx_xs_start, xs.rx_xs_count,
             xs.rx_prod_start, xs.rx_prod_count, xs.rx_xs_data,
             xs.prod_yield_func, xs.prod_yield_const, xs.prod_dist_start, xs.prod_dist_count,
@@ -571,8 +591,12 @@ class CEGPUSimulation:
             xs.corr_mu_x, xs.corr_mu_p, xs.corr_mu_c,
             xs.nbody_n, xs.nbody_mass_ratio, xs.nbody_A, xs.nbody_Q,
             xs.sab_e_max, xs.sab_e_start, xs.sab_e_count, xs.sab_n_eout, xs.sab_n_mu,
-            xs.sab_skewed, xs.sab_eout_offset, xs.sab_mu_offset,
+            xs.sab_skewed, xs.sab_eout_offset, xs.sab_mu_offset, xs.sab_cont_idx,
             xs.sab_e_in, xs.sab_xs, xs.sab_e_out, xs.sab_mu_out,
+            xs.sab_c_e_start, xs.sab_c_e_count, xs.sab_c_e_in,
+            xs.sab_c_tab_start, xs.sab_c_tab_count,
+            xs.sab_c_tab_mu_start, xs.sab_c_tab_nmu,
+            xs.sab_c_eout, xs.sab_c_p, xs.sab_c_c, xs.sab_c_mu,
             xs.nuc_urr_idx,
             xs.urr_e_start, xs.urr_e_count, xs.urr_n_cdf, xs.urr_interp, xs.urr_mult_smooth,
             xs.urr_e_min, xs.urr_e_max, xs.urr_tab_offset,
@@ -591,9 +615,10 @@ class CEGPUSimulation:
             t.tally_cell_idx, t.tally_cell_stride,
             t.tally_mat_idx, t.tally_mat_stride,
             t.tally_univ_idx, t.tally_univ_stride,
+            t.tally_surf_idx, t.tally_surf_stride,
             t.ce_efilt_start, t.ce_efilt_count, t.ce_efilt_edges,
             t.efunc_start, t.efunc_count, t.efunc_interp, t.efunc_e, t.efunc_y,
-            t.cell_lut, t.mat_lut, t.univ_lut,
+            t.cell_lut, t.mat_lut, t.univ_lut, t.surf_lut,
             t.mesh_nx, t.mesh_ny, t.mesh_nz,
             t.mesh_llx, t.mesh_lly, t.mesh_llz,
             t.mesh_urx, t.mesh_ury, t.mesh_urz,
@@ -629,13 +654,17 @@ class CEGPUSimulation:
             IS_EIGENVALUE=self.is_eigenvalue,
             CREATE_FISSION_FIXED=(not self.is_eigenvalue) and self.create_fission_fixed,
             SURVIVAL_BIASING=self.survival_biasing,
-            SCORE_TALLIES=(score_tallies and t.has_any_tally),
-            SCORE_COLLISION_TALLIES=(score_tallies and t.has_collision_tally),
+            HAS_TALLIES=t.has_any_tally,
+            HAS_COLLISION_TALLIES=t.has_collision_tally,
+            HAS_SURFACE_TALLIES=t.has_surface_tally,
             HAS_REG_MESH=t.has_mesh_tally,
             HAS_CYL_MESH=t.has_cyl_mesh_tally,
             HAS_EFUNC=t.has_efunc_filter,
+            HAS_HEATING_LOCAL=(xs.has_heating_local and t.has_heating_local_tally),
+            HAS_KAPPA_FISSION=(xs.has_kappa_fission and t.has_kappa_fission_tally),
             HAS_MAT_MACRO=xs.has_mat_macro,
             HAS_SAB=xs.has_sab,
+            HAS_SAB_CONT=xs.has_sab_cont,
             HAS_URR=xs.has_urr,
             HAS_FISSION=xs.has_fission,
             HAS_KM=xs.has_km,
@@ -657,6 +686,7 @@ class CEGPUSimulation:
             HAS_LATTICE=g.has_lattice,
             HAS_TRANSLATION=g.has_translation,
             HAS_NEIGHBOR_LIST=g.has_neighbor_list,
+            num_stages=1,
         )
 
     def _transport_wave(self, n_cur: int, k_eff: float, score_tallies: bool) -> None:
@@ -666,6 +696,8 @@ class CEGPUSimulation:
         t = self.tallies_ir
         ww = self.ww_ir
         ww_active_i = 1 if ww.is_active else 0
+        keff_hl = float(k_eff) if self.is_eigenvalue else 1.0
+        score_tallies_i = 1 if score_tallies else 0
 
         while n_cur > 0:
             grid_adv = (triton.cdiv(n_cur, self.block_size),)
@@ -676,8 +708,8 @@ class CEGPUSimulation:
                 self.p_E, self.p_wgt, self.p_rng, self.p_urr_seed,
                 self.p_last_surf, self.p_events,
                 self.p_state, self.p_cell, self.p_mat, self.p_univ,
-                self.p_sig_t, self.p_sig_abs, self.p_sig_fiss, self.p_sig_nuf,
-                g.root_universe_idx, g.n_cells, xs.n_materials, g.n_universes,
+                self.p_sig_t, self.p_sig_abs, self.p_sig_fiss, self.p_sig_nuf, self.p_sig_hl, self.p_sig_kf,
+                g.root_universe_idx, g.n_cells, xs.n_materials, g.n_universes, max(1, g.n_surfaces),
                 g.surf_type, g.surf_bc, g.surf_albedo,
                 g.surf_c0, g.surf_c1, g.surf_c2, g.surf_c3,
                 g.cell_fill_type, g.cell_fill_idx,
@@ -690,15 +722,18 @@ class CEGPUSimulation:
                 g.lat_px, g.lat_py, g.lat_pz,
                 g.lat_outer_univ, g.lat_univ_offset, g.lat_univs,
                 g.surf_nb_start, g.surf_nb_count, g.surf_nb_cells, g.surf_nb_univs,
+                keff_hl, score_tallies_i,
                 xs.mat_has_macro, xs.mat_e_start, xs.mat_e_count,
                 xs.mat_log_e_min, xs.mat_inv_dlog_e, xs.mat_hash_table,
                 xs.mat_urr_emin, xs.mat_urr_emax,
                 xs.mat_e_grid, xs.mat_xs_total, xs.mat_xs_absorption, xs.mat_xs_fission, xs.mat_xs_nu_fission,
+                xs.mat_xs_kappa_fission, xs.mat_xs_hl_901, xs.mat_xs_hl_kfiss,
                 xs.mat_nuc_start, xs.mat_nuc_count,
                 xs.mat_nuc_idx, xs.mat_nuc_density, xs.mat_nuc_sab_idx, xs.mat_nuc_sab_frac,
                 xs.nuc_e_start, xs.nuc_e_count,
                 xs.nuc_log_e_min, xs.nuc_inv_dlog_e, xs.nuc_hash_table,
                 xs.e_grid, xs.xs_total, xs.xs_elastic, xs.xs_absorption, xs.xs_fission, xs.xs_nu_fission,
+                xs.nuc_fiss_q, xs.xs_hl_901, xs.xs_hl_qfiss,
                 xs.sab_e_max, xs.sab_e_start, xs.sab_e_count, xs.sab_e_in, xs.sab_xs,
                 xs.nuc_urr_idx,
                 xs.urr_e_start, xs.urr_e_count, xs.urr_n_cdf, xs.urr_interp, xs.urr_mult_smooth,
@@ -715,9 +750,10 @@ class CEGPUSimulation:
                 t.tally_cell_idx, t.tally_cell_stride,
                 t.tally_mat_idx, t.tally_mat_stride,
                 t.tally_univ_idx, t.tally_univ_stride,
+                t.tally_surf_idx, t.tally_surf_stride,
                 t.ce_efilt_start, t.ce_efilt_count, t.ce_efilt_edges,
                 t.efunc_start, t.efunc_count, t.efunc_interp, t.efunc_e, t.efunc_y,
-                t.cell_lut, t.mat_lut, t.univ_lut,
+                t.cell_lut, t.mat_lut, t.univ_lut, t.surf_lut,
                 t.mesh_nx, t.mesh_ny, t.mesh_nz,
                 t.mesh_llx, t.mesh_lly, t.mesh_llz,
                 t.mesh_urx, t.mesh_ury, t.mesh_urz,
@@ -750,13 +786,16 @@ class CEGPUSimulation:
                 COINC_TOL=1.0e-10,
                 REL_TOL=1.0e-12,
                 IS_EIGENVALUE=self.is_eigenvalue,
-                SCORE_TALLIES=(score_tallies and t.has_any_tally),
+                HAS_TALLIES=t.has_any_tally,
+                HAS_SURFACE_TALLIES=t.has_surface_tally,
                 HAS_REG_MESH=t.has_mesh_tally,
                 HAS_CYL_MESH=t.has_cyl_mesh_tally,
                 HAS_EFUNC=t.has_efunc_filter,
                 HAS_MAT_MACRO=xs.has_mat_macro,
                 HAS_SAB=xs.has_sab,
                 HAS_URR=xs.has_urr,
+                HAS_HEATING_LOCAL=(xs.has_heating_local and t.has_heating_local_tally),
+                HAS_KAPPA_FISSION=(xs.has_kappa_fission and t.has_kappa_fission_tally),
                 HAS_WW=ww.has_ww,
                 WW_MESH_TYPE=ww.mesh_type,
                 WW_REG_ZUNB=ww.reg_z_unbounded,
@@ -773,6 +812,7 @@ class CEGPUSimulation:
                 HAS_LATTICE=g.has_lattice,
                 HAS_TRANSLATION=g.has_translation,
                 HAS_NEIGHBOR_LIST=g.has_neighbor_list,
+                num_stages=1,
             )
 
             # Dispatch compacted colliding particles to collision physics kernel
@@ -786,7 +826,7 @@ class CEGPUSimulation:
                     self.p_ux, self.p_uy, self.p_uz,
                     self.p_E, self.p_wgt, self.p_rng, self.p_urr_seed,
                     self.p_last_surf, self.p_state, self.p_cell, self.p_mat, self.p_univ,
-                    self.p_sig_t, self.p_sig_abs, self.p_sig_fiss, self.p_sig_nuf,
+                    self.p_sig_t, self.p_sig_abs, self.p_sig_fiss, self.p_sig_nuf, self.p_sig_hl, self.p_sig_kf,
                     xs.mat_nuc_start, xs.mat_nuc_count, xs.mat_kT,
                     xs.mat_nuc_idx, xs.mat_nuc_density, xs.mat_nuc_sab_idx, xs.mat_nuc_sab_frac,
                     xs.nuc_awr, xs.nuc_kT, xs.nuc_fissionable,
@@ -817,14 +857,18 @@ class CEGPUSimulation:
                     xs.corr_mu_x, xs.corr_mu_p, xs.corr_mu_c,
                     xs.nbody_n, xs.nbody_mass_ratio, xs.nbody_A, xs.nbody_Q,
                     xs.sab_e_max, xs.sab_e_start, xs.sab_e_count, xs.sab_n_eout, xs.sab_n_mu,
-                    xs.sab_skewed, xs.sab_eout_offset, xs.sab_mu_offset,
+                    xs.sab_skewed, xs.sab_eout_offset, xs.sab_mu_offset, xs.sab_cont_idx,
                     xs.sab_e_in, xs.sab_xs, xs.sab_e_out, xs.sab_mu_out,
+                    xs.sab_c_e_start, xs.sab_c_e_count, xs.sab_c_e_in,
+                    xs.sab_c_tab_start, xs.sab_c_tab_count,
+                    xs.sab_c_tab_mu_start, xs.sab_c_tab_nmu,
+                    xs.sab_c_eout, xs.sab_c_p, xs.sab_c_c, xs.sab_c_mu,
                     xs.nuc_urr_idx,
                     xs.urr_e_start, xs.urr_e_count, xs.urr_n_cdf, xs.urr_interp, xs.urr_mult_smooth,
                     xs.urr_e_min, xs.urr_e_max, xs.urr_tab_offset,
                     xs.urr_inel_thresh, xs.urr_inel_start, xs.urr_inel_count,
                     xs.urr_energy, xs.urr_cdf, xs.urr_el, xs.urr_fiss, xs.urr_ng, xs.urr_inel_xs,
-                    float(k_eff), self.gt_batch,
+                    float(k_eff), score_tallies_i, self.gt_batch,
                     self.fb_rx, self.fb_ry, self.fb_rz,
                     self.fb_ux, self.fb_uy, self.fb_uz,
                     self.fb_E, self.fb_wgt, self.fb_count, self.fb_cap,
@@ -870,11 +914,14 @@ class CEGPUSimulation:
                     IS_EIGENVALUE=self.is_eigenvalue,
                     CREATE_FISSION_FIXED=(not self.is_eigenvalue) and self.create_fission_fixed,
                     SURVIVAL_BIASING=self.survival_biasing,
-                    SCORE_COLLISION_TALLIES=(score_tallies and t.has_collision_tally),
+                    HAS_COLLISION_TALLIES=t.has_collision_tally,
                     HAS_REG_MESH=t.has_mesh_tally,
                     HAS_CYL_MESH=t.has_cyl_mesh_tally,
                     HAS_EFUNC=t.has_efunc_filter,
+                    HAS_HEATING_LOCAL=(xs.has_heating_local and t.has_heating_local_tally),
+                    HAS_KAPPA_FISSION=(xs.has_kappa_fission and t.has_kappa_fission_tally),
                     HAS_SAB=xs.has_sab,
+                    HAS_SAB_CONT=xs.has_sab_cont,
                     HAS_URR=xs.has_urr,
                     HAS_FISSION=xs.has_fission,
                     HAS_KM=xs.has_km,
@@ -883,6 +930,7 @@ class CEGPUSimulation:
                     HAS_WW=ww.has_ww,
                     WW_MESH_TYPE=ww.mesh_type,
                     WW_REG_ZUNB=ww.reg_z_unbounded,
+                    num_stages=1,
                 )
 
             # Compact active pool
@@ -895,14 +943,15 @@ class CEGPUSimulation:
         score_tallies: bool,
         *,
         n_particles: int | None = None,
+        reset_tallies: bool = True,
     ) -> tuple[int, list[int]]:
-        """Execute one full batch (including secondary waves), leaving gt_batch/tallies on GPU."""
+        """Execute one generation (including secondary waves), leaving gt_batch/tallies on GPU."""
         N = self.n_particles if n_particles is None else int(n_particles)
         self.gt_batch.zero_()
         self.fb_count.zero_()
         self._ensure_sec_cap(N)
         do_tallies = score_tallies or bool(self.ww_ir.generators)
-        if do_tallies:
+        if do_tallies and reset_tallies:
             self.tallies_ir.reset_batch()
         if self.transport_mode == "persistent":
             # Primary wave reads directly from source bank with zero copy
@@ -983,9 +1032,18 @@ class CEGPUSimulation:
         n_fiss = int(self.fb_count.item()) if self.is_eigenvalue else 0
         return n_fiss, wave_sizes
 
-    def _run_batch(self, gen_id: int, k_eff: float, score_tallies: bool) -> tuple[np.ndarray, int, list[int]]:
-        """Execute one full batch including wave-based secondary bank draining."""
-        n_fiss, wave_sizes = self.run_batch_async(gen_id, k_eff, score_tallies)
+    def _run_batch(
+        self,
+        gen_id: int,
+        k_eff: float,
+        score_tallies: bool,
+        *,
+        reset_tallies: bool = True,
+    ) -> tuple[np.ndarray, int, list[int]]:
+        """Execute one generation including wave-based secondary bank draining."""
+        n_fiss, wave_sizes = self.run_batch_async(
+            gen_id, k_eff, score_tallies, reset_tallies=reset_tallies
+        )
         gt = self.gt_batch.detach().cpu().numpy() / float(self.n_particles)
         return gt, n_fiss, wave_sizes
 
@@ -1125,6 +1183,8 @@ class CEGPUSimulation:
             entropy_list: list[float] = []
             n_realizations = 0
             k_eff = 1.0
+            k_act_sum = 0.0
+            n_act_gens = 0
 
             t_inactive = 0.0
             t_active = 0.0
@@ -1132,27 +1192,47 @@ class CEGPUSimulation:
             if self.is_eigenvalue:
                 self._init_source(gen_id=0)
 
+            G = self.gen_per_batch
             for batch in range(1, self.n_batches + 1):
                 t_b0 = time.perf_counter()
                 is_active = batch > self.n_inactive
+                gt_batch_acc = np.zeros(4, dtype=np.float64)
+                k_gen = 1.0
+                wave_sizes: list[int] = []
 
-                if not self.is_eigenvalue:
-                    self._init_source(gen_id=batch)
+                for gen in range(1, G + 1):
+                    overall_gen = (batch - 1) * G + gen
+                    if not self.is_eigenvalue:
+                        self._init_source(gen_id=overall_gen)
 
-                gt, n_fiss, wave_sizes = self._run_batch(batch, k_eff, score_tallies=is_active)
+                    gt_gen, n_fiss, w_sizes = self._run_batch(
+                        overall_gen,
+                        k_eff,
+                        score_tallies=is_active,
+                        reset_tallies=(gen == 1),
+                    )
+                    wave_sizes = w_sizes
+                    gt_batch_acc += gt_gen
+
+                    if self.is_eigenvalue:
+                        k_gen = float(gt_gen[0]) if gt_gen[0] > 0.0 else float(gt_gen[2])
+                        k_generation.append(k_gen)
+                        if is_active:
+                            k_act_sum += k_gen
+                            n_act_gens += 1
+                            k_eff = k_act_sum / float(n_act_gens)
+                        else:
+                            k_eff = k_gen if k_gen > 0.0 else 1.0
+                        ent = self._compute_shannon_entropy()
+                        if ent is not None:
+                            entropy_list.append(ent)
+                        if n_fiss > 0:
+                            self._comb_fission_bank(n_fiss, gen_id=overall_gen)
+                        else:
+                            self._init_source(gen_id=overall_gen)
+
+                gt = gt_batch_acc / float(G)
                 gt_last[:] = gt
-
-                if self.is_eigenvalue:
-                    k_gen = float(gt[0]) if gt[0] > 0.0 else float(gt[2])
-                    k_generation.append(k_gen)
-                    k_eff = k_gen if k_gen > 0.0 else 1.0
-                    ent = self._compute_shannon_entropy()
-                    if ent is not None:
-                        entropy_list.append(ent)
-                    if n_fiss > 0:
-                        self._comb_fission_bank(n_fiss, gen_id=batch)
-                    else:
-                        self._init_source(gen_id=batch)
 
                 if is_active:
                     n_realizations += 1
@@ -1161,9 +1241,11 @@ class CEGPUSimulation:
                     k_col_abs += gt[0] * gt[1]
                     k_col_tra += gt[0] * gt[2]
                     k_abs_tra += gt[1] * gt[2]
-                    self.tallies_ir.accumulate_batch(self.n_particles)
+                    self.tallies_ir.accumulate_batch(self.n_particles * G)
                 elif self.ww_ir.generators:
-                    self.tallies_ir.accumulate_batch(self.n_particles, include_internal_only=True)
+                    self.tallies_ir.accumulate_batch(
+                        self.n_particles * G, include_internal_only=True
+                    )
 
                 # On-the-fly MAGIC weight window update
                 if self.ww_ir.generators:
@@ -1179,15 +1261,18 @@ class CEGPUSimulation:
                 if output:
                     if self.is_eigenvalue:
                         if is_active and n_realizations >= 2:
+                            k_act_cur = np.array(
+                                k_generation[self.n_inactive * G :], dtype=np.float64
+                            )
                             k_m, k_s = compute_combined_keff(
                                 n_realizations, gt_sum, gt_sum_sq,
                                 k_col_abs, k_col_tra, k_abs_tra,
-                                float(np.mean(k_generation[self.n_inactive:])),
-                                float(np.std(k_generation[self.n_inactive:], ddof=1) / math.sqrt(n_realizations)),
+                                float(np.mean(k_act_cur)),
+                                float(np.std(k_act_cur, ddof=1) / math.sqrt(k_act_cur.size)),
                             )
-                            print(f" {batch:5d}/1   {k_gen:8.5f}   {k_m:8.5f} +/- {k_s:7.5f}", flush=True)
+                            print(f" {batch:5d}/{G}   {k_gen:8.5f}   {k_m:8.5f} +/- {k_s:7.5f}", flush=True)
                         else:
-                            print(f" {batch:5d}/1   {k_gen:8.5f}", flush=True)
+                            print(f" {batch:5d}/{G}   {k_gen:8.5f}", flush=True)
                     else:
                         w_info = f" (sec waves: {wave_sizes})" if wave_sizes else ""
                         print(f" Simulating batch {batch}/{self.n_batches} ... leakage={gt[3]:.5f}{w_info}", flush=True)
@@ -1197,7 +1282,7 @@ class CEGPUSimulation:
             n_lost = int(self.lost_count.item())
 
             if self.is_eigenvalue:
-                k_act = np.array(k_generation[self.n_inactive:], dtype=np.float64)
+                k_act = np.array(k_generation[self.n_inactive * G :], dtype=np.float64)
                 k_gen_mean = float(np.mean(k_act)) if k_act.size > 0 else 0.0
                 k_gen_std = float(np.std(k_act, ddof=1) / math.sqrt(k_act.size)) if k_act.size > 1 else float("inf")
                 k_comb = compute_combined_keff(
@@ -1220,7 +1305,7 @@ class CEGPUSimulation:
             }
 
             if output:
-                rate = (self.n_particles * self.n_batches) / max(t_sim, 1e-9)
+                rate = (self.n_particles * self.n_batches * G) / max(t_sim, 1e-9)
                 print(f"\n =======================>  GPU CE TIMING  <=======================")
                 print(f" Simulation time: {t_sim:.4f} s ({rate:,.0f} particles/s), lost={n_lost}")
                 if self.is_eigenvalue:

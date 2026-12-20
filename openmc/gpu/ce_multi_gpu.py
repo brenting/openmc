@@ -68,6 +68,9 @@ class MultiCEGPUSimulation:
         self.run_mode = model.settings.run_mode or "eigenvalue"
         self.is_eigenvalue = (self.run_mode == "eigenvalue")
         self.n_inactive = int(model.settings.inactive) if self.is_eigenvalue else 0
+        self.gen_per_batch = (
+            int(model.settings.generations_per_batch or 1) if self.is_eigenvalue else 1
+        )
         self.seed = int(model.settings.seed if model.settings.seed is not None else 1)
 
         base_counts, base_offsets = _partition_particles(self.n_particles, [1.0] * self.num_gpus)
@@ -277,6 +280,8 @@ class MultiCEGPUSimulation:
         entropy_list: list[float] = []
         n_realizations = 0
         k_eff = 1.0
+        k_act_sum = 0.0
+        n_act_gens = 0
         t_inactive = 0.0
         t_active = 0.0
         lb_weights = [1.0] * self.num_gpus
@@ -292,89 +297,103 @@ class MultiCEGPUSimulation:
             )
             print(f" Devices: {', '.join(dev_names)}", flush=True)
 
+        G = self.gen_per_batch
         with ThreadPoolExecutor(max_workers=self.num_gpus) as pool:
             for batch in range(1, self.n_batches + 1):
                 is_active = batch > self.n_inactive
                 self._sync_all_streams()
                 t_b0 = time.perf_counter()
+                gt_batch_acc = np.zeros(4, dtype=np.float64)
+                k_gen = 1.0
 
-                if not self.is_eigenvalue:
-                    def _src_w(k: int) -> None:
+                for gen in range(1, G + 1):
+                    overall_gen = (batch - 1) * G + gen
+                    if not self.is_eigenvalue:
+                        def _src_w(k: int) -> None:
+                            w = self.workers[k]
+                            st = self.streams[k]
+                            with torch.cuda.device(w.device), torch.cuda.stream(st):
+                                w.init_source(
+                                    n_particles=self.worker_counts[k],
+                                    pid_offset=self.worker_offsets[k],
+                                    gen_id=overall_gen,
+                                )
+                            st.synchronize()
+                        for f in [pool.submit(_src_w, k) for k in range(self.num_gpus)]:
+                            f.result()
+
+                    worker_times = [0.0] * self.num_gpus
+                    fiss_counts = [0] * self.num_gpus
+
+                    def _run_w(k: int) -> None:
                         w = self.workers[k]
                         st = self.streams[k]
+                        wt0 = time.perf_counter()
                         with torch.cuda.device(w.device), torch.cuda.stream(st):
-                            w.init_source(
+                            nf, _ = w.run_batch_async(
+                                overall_gen,
+                                k_eff,
+                                score_tallies=is_active,
                                 n_particles=self.worker_counts[k],
-                                pid_offset=self.worker_offsets[k],
-                                gen_id=batch,
+                                reset_tallies=(gen == 1),
                             )
                         st.synchronize()
-                    for f in [pool.submit(_src_w, k) for k in range(self.num_gpus)]:
+                        fiss_counts[k] = nf
+                        worker_times[k] = time.perf_counter() - wt0
+
+                    for f in [pool.submit(_run_w, k) for k in range(self.num_gpus)]:
                         f.result()
 
-                worker_times = [0.0] * self.num_gpus
-                fiss_counts = [0] * self.num_gpus
+                    # Reduce global tallies across GPUs for this generation
+                    gb_sum = np.zeros(4, dtype=np.float64)
+                    for w in self.workers:
+                        gb_sum += w.gt_batch.detach().cpu().numpy()
+                    gt_gen = gb_sum / float(self.n_particles)
+                    gt_batch_acc += gt_gen
 
-                def _run_w(k: int) -> None:
-                    w = self.workers[k]
-                    st = self.streams[k]
-                    wt0 = time.perf_counter()
-                    with torch.cuda.device(w.device), torch.cuda.stream(st):
-                        nf, _ = w.run_batch_async(
-                            batch,
-                            k_eff,
-                            score_tallies=is_active,
-                            n_particles=self.worker_counts[k],
+                    # Optional adaptive load balancing
+                    if self.load_balance and self.num_gpus > 1 and all(t > 1e-6 for t in worker_times):
+                        rates = [self.worker_counts[k] / worker_times[k] for k in range(self.num_gpus)]
+                        avg_r = sum(rates) / self.num_gpus
+                        rel = [min(2.0, max(0.25, r / avg_r)) for r in rates]
+                        lb_weights = [0.5 * lb_weights[k] + 0.5 * rel[k] for k in range(self.num_gpus)]
+                        next_counts, next_offsets = _partition_particles(
+                            self.n_particles, lb_weights, max_per_worker=self.max_per_worker
                         )
-                    st.synchronize()
-                    fiss_counts[k] = nf
-                    worker_times[k] = time.perf_counter() - wt0
-
-                for f in [pool.submit(_run_w, k) for k in range(self.num_gpus)]:
-                    f.result()
-
-                # Reduce global tallies across GPUs
-                gb_sum = np.zeros(4, dtype=np.float64)
-                for w in self.workers:
-                    gb_sum += w.gt_batch.detach().cpu().numpy()
-                gt = gb_sum / float(self.n_particles)
-                gt_last[:] = gt
-
-                # Optional adaptive load balancing
-                if self.load_balance and self.num_gpus > 1 and all(t > 1e-6 for t in worker_times):
-                    rates = [self.worker_counts[k] / worker_times[k] for k in range(self.num_gpus)]
-                    avg_r = sum(rates) / self.num_gpus
-                    rel = [min(2.0, max(0.25, r / avg_r)) for r in rates]
-                    lb_weights = [0.5 * lb_weights[k] + 0.5 * rel[k] for k in range(self.num_gpus)]
-                    next_counts, next_offsets = _partition_particles(
-                        self.n_particles, lb_weights, max_per_worker=self.max_per_worker
-                    )
-                else:
-                    next_counts, next_offsets = self.worker_counts, self.worker_offsets
-
-                if self.is_eigenvalue:
-                    k_gen = float(gt[0]) if gt[0] > 0.0 else float(gt[2])
-                    k_generation.append(k_gen)
-                    k_eff = k_gen if k_gen > 0.0 else 1.0
-                    ent = self._compute_global_entropy()
-                    if ent is not None:
-                        entropy_list.append(ent)
-                    if sum(fiss_counts) > 0:
-                        self._distributed_comb_nvlink(fiss_counts, next_counts, next_offsets, batch, host_rng)
                     else:
-                        def _reinit_w(k: int) -> None:
-                            with torch.cuda.device(self.workers[k].device), torch.cuda.stream(self.streams[k]):
-                                self.workers[k].init_source(
-                                    n_particles=next_counts[k],
-                                    pid_offset=next_offsets[k],
-                                    gen_id=batch,
-                                )
-                        for f in [pool.submit(_reinit_w, k) for k in range(self.num_gpus)]:
-                            f.result()
-                        self._sync_all_streams()
+                        next_counts, next_offsets = self.worker_counts, self.worker_offsets
 
-                self.worker_counts = next_counts
-                self.worker_offsets = next_offsets
+                    if self.is_eigenvalue:
+                        k_gen = float(gt_gen[0]) if gt_gen[0] > 0.0 else float(gt_gen[2])
+                        k_generation.append(k_gen)
+                        if is_active:
+                            k_act_sum += k_gen
+                            n_act_gens += 1
+                            k_eff = k_act_sum / float(n_act_gens)
+                        else:
+                            k_eff = k_gen if k_gen > 0.0 else 1.0
+                        ent = self._compute_global_entropy()
+                        if ent is not None:
+                            entropy_list.append(ent)
+                        if sum(fiss_counts) > 0:
+                            self._distributed_comb_nvlink(fiss_counts, next_counts, next_offsets, overall_gen, host_rng)
+                        else:
+                            def _reinit_w(k: int) -> None:
+                                with torch.cuda.device(self.workers[k].device), torch.cuda.stream(self.streams[k]):
+                                    self.workers[k].init_source(
+                                        n_particles=next_counts[k],
+                                        pid_offset=next_offsets[k],
+                                        gen_id=overall_gen,
+                                    )
+                            for f in [pool.submit(_reinit_w, k) for k in range(self.num_gpus)]:
+                                f.result()
+                            self._sync_all_streams()
+
+                    self.worker_counts = next_counts
+                    self.worker_offsets = next_offsets
+
+                gt = gt_batch_acc / float(G)
+                gt_last[:] = gt
 
                 # Reduce tally batch buffers onto GPU 0 before batch variance accumulation
                 if (is_active or has_ww_gen) and self.workers[0].tallies_ir.has_any_tally:
@@ -384,10 +403,10 @@ class MultiCEGPUSimulation:
                         for k in range(1, self.num_gpus):
                             buf0.add_(self.workers[k].tallies_ir.batch_buf.to(dev0))
                         if is_active:
-                            self.workers[0].tallies_ir.accumulate_batch(self.n_particles)
+                            self.workers[0].tallies_ir.accumulate_batch(self.n_particles * G)
                         elif has_ww_gen:
                             self.workers[0].tallies_ir.accumulate_batch(
-                                self.n_particles, include_internal_only=True
+                                self.n_particles * G, include_internal_only=True
                             )
                         torch.cuda.synchronize(dev0)
 
@@ -413,22 +432,25 @@ class MultiCEGPUSimulation:
 
                 if output and self.is_eigenvalue:
                     if is_active and n_realizations >= 2:
+                        k_act_cur = np.array(
+                            k_generation[self.n_inactive * G :], dtype=np.float64
+                        )
                         k_m, k_s = compute_combined_keff(
                             n_realizations, gt_sum, gt_sum_sq,
                             k_col_abs, k_col_tra, k_abs_tra,
-                            float(np.mean(k_generation[self.n_inactive:])),
-                            float(np.std(k_generation[self.n_inactive:], ddof=1) / math.sqrt(n_realizations)),
+                            float(np.mean(k_act_cur)),
+                            float(np.std(k_act_cur, ddof=1) / math.sqrt(k_act_cur.size)),
                         )
-                        print(f" {batch:5d}/1   {k_gen:8.5f}   {k_m:8.5f} +/- {k_s:7.5f}", flush=True)
+                        print(f" {batch:5d}/{G}   {k_gen:8.5f}   {k_m:8.5f} +/- {k_s:7.5f}", flush=True)
                     else:
-                        print(f" {batch:5d}/1   {k_gen:8.5f}", flush=True)
+                        print(f" {batch:5d}/{G}   {k_gen:8.5f}", flush=True)
 
         self._sync_all_streams()
         t_sim = time.perf_counter() - t_sim0
         n_lost = sum(int(w.lost_count.item()) for w in self.workers)
 
         if self.is_eigenvalue:
-            k_act = np.array(k_generation[self.n_inactive:], dtype=np.float64)
+            k_act = np.array(k_generation[self.n_inactive * G :], dtype=np.float64)
             k_gen_mean = float(np.mean(k_act)) if k_act.size > 0 else 0.0
             k_gen_std = float(np.std(k_act, ddof=1) / math.sqrt(k_act.size)) if k_act.size > 1 else float("inf")
             k_comb = compute_combined_keff(
@@ -526,6 +548,9 @@ class DistributedCEGPUSimulation:
         self.run_mode = model.settings.run_mode or "eigenvalue"
         self.is_eigenvalue = (self.run_mode == "eigenvalue")
         self.n_inactive = int(model.settings.inactive) if self.is_eigenvalue else 0
+        self.gen_per_batch = (
+            int(model.settings.generations_per_batch or 1) if self.is_eigenvalue else 1
+        )
         self.seed = int(model.settings.seed if model.settings.seed is not None else 1)
 
         counts, offsets = _partition_particles(self.n_particles, [1.0] * self.world_size)
@@ -697,48 +722,64 @@ class DistributedCEGPUSimulation:
         entropy_list: list[float] = []
         n_realizations = 0
         k_eff = 1.0
+        k_act_sum = 0.0
+        n_act_gens = 0
         t_inactive = t_active = 0.0
         has_ww_gen = bool(self.worker.ww_ir.generators)
+        G = self.gen_per_batch
 
         for batch in range(1, self.n_batches + 1):
             is_active = batch > self.n_inactive
             torch.cuda.synchronize(self.device)
             t_b0 = time.perf_counter()
+            gt_batch_acc = np.zeros(4, dtype=np.float64)
 
-            if not self.is_eigenvalue:
-                self.worker.init_source(n_particles=self.local_n, pid_offset=self.local_offset, gen_id=batch)
+            for gen in range(1, G + 1):
+                overall_gen = (batch - 1) * G + gen
+                if not self.is_eigenvalue:
+                    self.worker.init_source(n_particles=self.local_n, pid_offset=self.local_offset, gen_id=overall_gen)
 
-            local_fiss, _ = self.worker.run_batch_async(batch, k_eff, score_tallies=is_active)
-            dist.all_reduce(self.worker.gt_batch, op=dist.ReduceOp.SUM)
-            torch.cuda.synchronize(self.device)
-
-            gt = (self.worker.gt_batch / float(self.n_particles)).detach().cpu().numpy()
-            gt_last[:] = gt
-
-            if self.is_eigenvalue:
-                k_gen = float(gt[0]) if gt[0] > 0.0 else float(gt[2])
-                k_generation.append(k_gen)
-                k_eff = k_gen if k_gen > 0.0 else 1.0
-                hist = self.worker.compute_entropy_counts(self.local_n)
-                if hist is not None:
-                    dist.all_reduce(hist, op=dist.ReduceOp.SUM)
-                    nz = hist[hist > 0].to(torch.float64)
-                    if nz.numel() > 0:
-                        p = nz / nz.sum()
-                        entropy_list.append(float((-p * torch.log2(p)).sum().item()))
-                    else:
-                        entropy_list.append(0.0)
-                self._distributed_comb_nccl(local_fiss, batch, host_rng)
+                local_fiss, _ = self.worker.run_batch_async(
+                    overall_gen, k_eff, score_tallies=is_active, reset_tallies=(gen == 1)
+                )
+                dist.all_reduce(self.worker.gt_batch, op=dist.ReduceOp.SUM)
                 torch.cuda.synchronize(self.device)
+
+                gt_gen = (self.worker.gt_batch / float(self.n_particles)).detach().cpu().numpy()
+                gt_batch_acc += gt_gen
+
+                if self.is_eigenvalue:
+                    k_gen = float(gt_gen[0]) if gt_gen[0] > 0.0 else float(gt_gen[2])
+                    k_generation.append(k_gen)
+                    if is_active:
+                        k_act_sum += k_gen
+                        n_act_gens += 1
+                        k_eff = k_act_sum / float(n_act_gens)
+                    else:
+                        k_eff = k_gen if k_gen > 0.0 else 1.0
+                    hist = self.worker.compute_entropy_counts(self.local_n)
+                    if hist is not None:
+                        dist.all_reduce(hist, op=dist.ReduceOp.SUM)
+                        nz = hist[hist > 0].to(torch.float64)
+                        if nz.numel() > 0:
+                            p = nz / nz.sum()
+                            entropy_list.append(float((-p * torch.log2(p)).sum().item()))
+                        else:
+                            entropy_list.append(0.0)
+                    self._distributed_comb_nccl(local_fiss, overall_gen, host_rng)
+                    torch.cuda.synchronize(self.device)
+
+            gt = gt_batch_acc / float(G)
+            gt_last[:] = gt
 
             if (is_active or has_ww_gen) and self.worker.tallies_ir.has_any_tally:
                 dist.all_reduce(self.worker.tallies_ir.batch_buf, op=dist.ReduceOp.SUM)
                 if self.rank == 0:
                     if is_active:
-                        self.worker.tallies_ir.accumulate_batch(self.n_particles)
+                        self.worker.tallies_ir.accumulate_batch(self.n_particles * G)
                     elif has_ww_gen:
                         self.worker.tallies_ir.accumulate_batch(
-                            self.n_particles, include_internal_only=True
+                            self.n_particles * G, include_internal_only=True
                         )
 
             if is_active:
@@ -773,7 +814,7 @@ class DistributedCEGPUSimulation:
         sp_path = self.cwd / f"statepoint.{self.n_batches}.h5"
         if self.rank == 0:
             if self.is_eigenvalue:
-                k_act = np.array(k_generation[self.n_inactive:], dtype=np.float64)
+                k_act = np.array(k_generation[self.n_inactive * G :], dtype=np.float64)
                 k_gen_mean = float(np.mean(k_act)) if k_act.size > 0 else 0.0
                 k_gen_std = float(np.std(k_act, ddof=1) / math.sqrt(k_act.size)) if k_act.size > 1 else float("inf")
                 k_comb = compute_combined_keff(

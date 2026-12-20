@@ -17,6 +17,9 @@ SCORE_NU_FISSION = 2
 SCORE_ABSORPTION = 3
 SCORE_SCATTER = 4
 SCORE_TOTAL = 5
+SCORE_HEATING_LOCAL = 6
+SCORE_KAPPA_FISSION = 7
+SCORE_CURRENT = 8
 
 SCORE_NAME_TO_CODE = {
     "flux": SCORE_FLUX,
@@ -25,6 +28,9 @@ SCORE_NAME_TO_CODE = {
     "absorption": SCORE_ABSORPTION,
     "scatter": SCORE_SCATTER,
     "total": SCORE_TOTAL,
+    "heating-local": SCORE_HEATING_LOCAL,
+    "kappa-fission": SCORE_KAPPA_FISSION,
+    "current": SCORE_CURRENT,
 }
 
 # Filter type codes
@@ -34,6 +40,7 @@ FILT_ENERGY = 2
 FILT_CELL = 3
 FILT_MATERIAL = 4
 FILT_UNIVERSE = 5
+FILT_SURFACE = 6
 
 # Mesh type codes
 MESH_NONE = 0
@@ -43,6 +50,7 @@ MESH_CYLINDRICAL = 2
 # Estimator codes
 EST_TRACKLENGTH = 0
 EST_COLLISION = 1
+EST_SURFACE = 2
 
 # EnergyFunctionFilter interpolation codes (matches OpenMC Interpolation enum)
 EFUNC_INTERP_TO_CODE = {
@@ -85,6 +93,8 @@ class CompiledTallySpec:
     mat_stride: int = 0
     univ_lut_idx: int = -1
     univ_stride: int = 0
+    surf_lut_idx: int = -1
+    surf_stride: int = 0
 
     # Offset into the flat GPU batch buffer: shape [n_stripes, n_filter_bins * n_score_bins]
     buf_offset: int = 0
@@ -169,6 +179,8 @@ class CompiledTallies:
     tally_mat_stride: torch.Tensor
     tally_univ_idx: torch.Tensor     # int32 [T] (-1 if no UniverseFilter)
     tally_univ_stride: torch.Tensor
+    tally_surf_idx: torch.Tensor     # int32 [T] (-1 if no SurfaceFilter)
+    tally_surf_stride: torch.Tensor
 
     # RegularMesh parameter arrays [max(1, n_meshes)]
     mesh_nx: torch.Tensor
@@ -217,13 +229,17 @@ class CompiledTallies:
     cell_lut: torch.Tensor    # int32 [max(1, n_cluts), n_cells] -> cbin or -1
     mat_lut: torch.Tensor     # int32 [max(1, n_mluts), n_mats] -> mbin or -1
     univ_lut: torch.Tensor    # int32 [max(1, n_uluts), n_univs] -> ubin or -1
+    surf_lut: torch.Tensor    # int32 [max(1, n_sluts), n_surfs] -> sbin or -1
 
     # Fast-path flags for Triton constexpr specialization
     has_any_tally: bool = False
     has_mesh_tally: bool = False
     has_cyl_mesh_tally: bool = False
     has_collision_tally: bool = False
+    has_surface_tally: bool = False
     has_efunc_filter: bool = False
+    has_heating_local_tally: bool = False
+    has_kappa_fission_tally: bool = False
 
     def reset_batch(self) -> None:
         if self.has_any_tally:
@@ -317,6 +333,7 @@ def compile_tallies(
     cell_luts: list[np.ndarray] = []
     mat_luts: list[np.ndarray] = []
     univ_luts: list[np.ndarray] = []
+    surf_luts: list[np.ndarray] = []
 
     score_codes_flat: list[int] = []
     buf_offset = 0
@@ -333,16 +350,6 @@ def compile_tallies(
         if tally.derivative is not None:
             raise NotImplementedError(f"Tally {tally.id} derivatives are not supported on GPU.")
 
-        est = tally.estimator or "tracklength"
-        if est == "tracklength":
-            est_code = EST_TRACKLENGTH
-        elif est == "collision":
-            est_code = EST_COLLISION
-        else:
-            raise NotImplementedError(
-                f"Tally {tally.id} estimator '{est}' is not supported on GPU (use 'tracklength' or 'collision')."
-            )
-
         sc_codes = []
         for sc in tally.scores:
             if sc not in SCORE_NAME_TO_CODE:
@@ -352,6 +359,27 @@ def compile_tallies(
             sc_codes.append(SCORE_NAME_TO_CODE[sc])
 
         filters = list(tally.filters)
+        has_surf_filter = any(isinstance(f, openmc.SurfaceFilter) for f in filters)
+        is_surface_tally = has_surf_filter or (SCORE_CURRENT in sc_codes)
+
+        if is_surface_tally:
+            for sc_code in sc_codes:
+                if sc_code not in (SCORE_CURRENT, SCORE_FLUX):
+                    raise ValueError(
+                        f"Tally {tally.id}: surface tallies only support 'current' and 'flux' scores."
+                    )
+            est = "analog"
+            est_code = EST_SURFACE
+        else:
+            est = tally.estimator or "tracklength"
+            if est == "tracklength":
+                est_code = EST_TRACKLENGTH
+            elif est == "collision":
+                est_code = EST_COLLISION
+            else:
+                raise NotImplementedError(
+                    f"Tally {tally.id} estimator '{est}' is not supported on GPU (use 'tracklength' or 'collision')."
+                )
         # Compute filter strides (row-major, matching OpenMC Tally::set_strides)
         bin_counts = [int(f.num_bins) for f in filters]
         strides = [1] * len(filters)
@@ -375,6 +403,8 @@ def compile_tallies(
         mat_stride = 0
         univ_idx = -1
         univ_stride = 0
+        surf_idx = -1
+        surf_stride = 0
 
         for filt, stride in zip(filters, strides):
             if isinstance(filt, openmc.MeshFilter):
@@ -509,6 +539,17 @@ def compile_tallies(
                 univ_idx = len(univ_luts)
                 univ_luts.append(lut)
                 univ_stride = stride
+            elif isinstance(filt, openmc.SurfaceFilter):
+                if surf_idx != -1:
+                    raise NotImplementedError("Multiple SurfaceFilters on one tally are not supported on GPU.")
+                lut = np.full(max(1, geom_ir.n_surfaces), -1, dtype=np.int32)
+                for b, sid in enumerate(filt.bins):
+                    sid_int = int(sid)
+                    if sid_int in geom_ir.surface_id_to_idx:
+                        lut[geom_ir.surface_id_to_idx[sid_int]] = b
+                surf_idx = len(surf_luts)
+                surf_luts.append(lut)
+                surf_stride = stride
             else:
                 raise NotImplementedError(
                     f"Filter type {type(filt).__name__} on tally {tally.id} is not supported on GPU."
@@ -546,6 +587,8 @@ def compile_tallies(
             mat_stride=mat_stride,
             univ_lut_idx=univ_idx,
             univ_stride=univ_stride,
+            surf_lut_idx=surf_idx,
+            surf_stride=surf_stride,
             buf_offset=buf_offset,
             n_stripes=n_stripes,
             is_internal=is_internal,
@@ -579,6 +622,8 @@ def compile_tallies(
     t_matstr = np.zeros(t_alloc, dtype=np.int32)
     t_uidx = np.full(t_alloc, -1, dtype=np.int32)
     t_ustr = np.zeros(t_alloc, dtype=np.int32)
+    t_sidx = np.full(t_alloc, -1, dtype=np.int32)
+    t_sstr = np.zeros(t_alloc, dtype=np.int32)
 
     sc_pos = 0
     for i, sp in enumerate(specs):
@@ -604,6 +649,8 @@ def compile_tallies(
         t_matstr[i] = sp.mat_stride
         t_uidx[i] = sp.univ_lut_idx
         t_ustr[i] = sp.univ_stride
+        t_sidx[i] = sp.surf_lut_idx
+        t_sstr[i] = sp.surf_stride
 
     if not score_codes_flat:
         score_codes_flat = [0]
@@ -678,6 +725,7 @@ def compile_tallies(
     clut_arr = np.stack(cell_luts, axis=0) if cell_luts else np.full((1, max(1, geom_ir.n_cells)), -1, dtype=np.int32)
     mlut_arr = np.stack(mat_luts, axis=0) if mat_luts else np.full((1, n_materials), -1, dtype=np.int32)
     ulut_arr = np.stack(univ_luts, axis=0) if univ_luts else np.full((1, max(1, geom_ir.n_universes)), -1, dtype=np.int32)
+    slut_arr = np.stack(surf_luts, axis=0) if surf_luts else np.full((1, max(1, geom_ir.n_surfaces)), -1, dtype=np.int32)
 
     return CompiledTallies(
         specs=specs,
@@ -707,6 +755,8 @@ def compile_tallies(
         tally_mat_stride=_ti(t_matstr),
         tally_univ_idx=_ti(t_uidx),
         tally_univ_stride=_ti(t_ustr),
+        tally_surf_idx=_ti(t_sidx),
+        tally_surf_stride=_ti(t_sstr),
         mesh_nx=_ti(m_nx),
         mesh_ny=_ti(m_ny),
         mesh_nz=_ti(m_nz),
@@ -747,9 +797,13 @@ def compile_tallies(
         cell_lut=_ti(clut_arr),
         mat_lut=_ti(mlut_arr),
         univ_lut=_ti(ulut_arr),
+        surf_lut=_ti(slut_arr),
         has_any_tally=(n_tallies > 0),
         has_mesh_tally=(len(meshes) > 0),
         has_cyl_mesh_tally=(len(cyl_meshes) > 0),
         has_collision_tally=any(sp.estimator_code == EST_COLLISION for sp in specs),
+        has_surface_tally=any(sp.estimator_code == EST_SURFACE for sp in specs),
         has_efunc_filter=(len(efunc_start_list) > 0),
+        has_heating_local_tally=any(SCORE_HEATING_LOCAL in sp.score_codes for sp in specs),
+        has_kappa_fission_tally=any(SCORE_KAPPA_FISSION in sp.score_codes for sp in specs),
     )

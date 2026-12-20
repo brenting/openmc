@@ -72,7 +72,7 @@ def is_inelastic_scatter_mt(mt: int) -> bool:
 
 
 def _resolve_cross_sections_xml(model: openmc.Model) -> Path:
-    """Locate cross_sections.xml via model, openmc.config, env var, or default ~/nndc_hdf5."""
+    """Locate cross_sections.xml via model, openmc.config, or OPENMC_CROSS_SECTIONS."""
     candidates: list[Path] = []
     mat_cs = getattr(model.materials, "cross_sections", None)
     if mat_cs:
@@ -83,14 +83,13 @@ def _resolve_cross_sections_xml(model: openmc.Model) -> Path:
     env_cs = os.environ.get("OPENMC_CROSS_SECTIONS")
     if env_cs:
         candidates.append(Path(env_cs))
-    candidates.append(Path.home() / "nndc_hdf5" / "cross_sections.xml")
 
     for p in candidates:
         if p.exists():
             return p
     raise FileNotFoundError(
-        "Could not locate cross_sections.xml. Checked: "
-        + ", ".join(str(c) for c in candidates)
+        "Could not locate cross_sections.xml. Set the OPENMC_CROSS_SECTIONS "
+        "environment variable or model.materials.cross_sections."
     )
 
 
@@ -125,12 +124,25 @@ def _parse_cross_sections_xml(xml_path: Path) -> tuple[dict[str, Path], dict[str
 
 def _select_temperature_key(kts_group: h5py.Group, target_temp_K: float) -> tuple[str, float]:
     """Select the HDF5 temperature dataset key closest to target_temp_K."""
+    kts = {k: float(kts_group[k][()]) for k in kts_group.keys()}
+    return _pick_closest_tkey(kts, target_temp_K)
+
+
+def _probe_h5_kts(h5_path: Path) -> dict[str, float]:
+    """Read available {tkey: kT_eV} mapping from an HDF5 nuclide or S(a,b) file."""
+    with h5py.File(h5_path, "r") as f:
+        root_key = list(f.keys())[0]
+        kts_group = f[root_key]["kTs"]
+        return {k: float(kts_group[k][()]) for k in kts_group.keys()}
+
+
+def _pick_closest_tkey(kts: dict[str, float], target_temp_K: float) -> tuple[str, float]:
+    """Select the (tkey, kT_eV) closest to target_temp_K from a pre-probed kTs dict."""
     target_kT = target_temp_K * K_BOLTZMANN_EV_K
     best_key = None
     best_kT = 0.025301
     best_diff = float("inf")
-    for k in kts_group.keys():
-        val = float(kts_group[k][()])
+    for k, val in kts.items():
         diff = abs(val - target_kT)
         if diff < best_diff:
             best_diff = diff
@@ -324,7 +336,7 @@ class _CEBuilder:
         self.rx_prod_count: list[int] = []
         self.rx_xs_data: list[float] = []
 
-        # S(alpha, beta) thermal scattering pool (incoherent_inelastic_discrete)
+        # S(alpha, beta) thermal scattering pool (discrete + continuous incoherent_inelastic)
         self.sab_e_max: list[float] = []
         self.sab_awr: list[float] = []
         self.sab_e_start: list[int] = []
@@ -334,10 +346,24 @@ class _CEBuilder:
         self.sab_skewed: list[int] = []
         self.sab_eout_offset: list[int] = []
         self.sab_mu_offset: list[int] = []
+        self.sab_cont_idx: list[int] = []  # -1 if discrete, >=0 index into sab_c_*
         self.sab_e_in: list[float] = []
         self.sab_xs: list[float] = []
         self.sab_e_out: list[float] = []
         self.sab_mu_out: list[float] = []
+
+        # Continuous S(alpha, beta) pool (incoherent_inelastic, matches IncoherentInelasticAE)
+        self.sab_c_e_start: list[int] = []
+        self.sab_c_e_count: list[int] = []
+        self.sab_c_e_in: list[float] = []
+        self.sab_c_tab_start: list[int] = []
+        self.sab_c_tab_count: list[int] = []
+        self.sab_c_tab_mu_start: list[int] = []
+        self.sab_c_tab_nmu: list[int] = []
+        self.sab_c_eout: list[float] = []
+        self.sab_c_p: list[float] = []
+        self.sab_c_c: list[float] = []
+        self.sab_c_mu: list[float] = []
 
         # Unresolved Resonance Region (URR) probability tables pool
         self.urr_e_start: list[int] = []
@@ -689,7 +715,12 @@ class _CEBuilder:
         self.prod_dist_count.append(len(dist_keys))
         return p_idx
 
-    def add_sab_h5(self, sab_path: Path, target_temp_K: float) -> tuple[int, list[str]]:
+    def add_sab_h5(
+        self,
+        sab_path: Path,
+        target_temp_K: float,
+        tkey_override: str | None = None,
+    ) -> tuple[int, list[str]]:
         """Add an S(alpha, beta) thermal scattering HDF5 file -> (sab_idx, target_nuclide_names)."""
         with h5py.File(sab_path, "r") as f:
             root_key = list(f.keys())[0]
@@ -701,7 +732,10 @@ class _CEBuilder:
                 n.decode("ascii") if isinstance(n, bytes) else str(n)
                 for n in np.atleast_1d(nucs_raw)
             ]
-            tkey, _ = _select_temperature_key(g["kTs"], target_temp_K)
+            if tkey_override is not None:
+                tkey = tkey_override
+            else:
+                tkey, _ = _select_temperature_key(g["kTs"], target_temp_K)
             tg = g[tkey]
             if "inelastic" not in tg:
                 raise NotImplementedError(f"S(a,b) file {sab_path} missing inelastic group.")
@@ -711,32 +745,74 @@ class _CEBuilder:
             dtype_str = dist.attrs.get("type", b"")
             if isinstance(dtype_str, bytes):
                 dtype_str = dtype_str.decode("ascii")
-            if dtype_str != "incoherent_inelastic_discrete":
-                raise NotImplementedError(
-                    f"S(a,b) distribution type '{dtype_str}' in {sab_path} is not yet supported."
-                )
-            e_out = np.asarray(dist["energy_out"][()], dtype=np.float64)  # (n_e, n_eout)
-            mu_out = np.asarray(dist["mu_out"][()], dtype=np.float64)     # (n_e, n_eout, n_mu)
-            skewed = 1 if bool(dist["skewed"][()]) else 0
 
             idx = len(self.sab_e_max)
             n_e = xs_data.shape[1]
-            n_eout = e_out.shape[1]
-            n_mu = mu_out.shape[2]
             self.sab_e_max.append(e_max)
             self.sab_awr.append(awr)
             self.sab_e_start.append(len(self.sab_e_in))
             self.sab_e_count.append(n_e)
-            self.sab_n_eout.append(n_eout)
-            self.sab_n_mu.append(n_mu)
-            self.sab_skewed.append(skewed)
-            self.sab_eout_offset.append(len(self.sab_e_out))
-            self.sab_mu_offset.append(len(self.sab_mu_out))
-
             self.sab_e_in.extend(xs_data[0].tolist())
             self.sab_xs.extend(xs_data[1].tolist())
-            self.sab_e_out.extend(e_out.ravel().tolist())
-            self.sab_mu_out.extend(mu_out.ravel().tolist())
+
+            if dtype_str == "incoherent_inelastic_discrete":
+                e_out = np.asarray(dist["energy_out"][()], dtype=np.float64)  # (n_e, n_eout)
+                mu_out = np.asarray(dist["mu_out"][()], dtype=np.float64)     # (n_e, n_eout, n_mu)
+                skewed = 1 if bool(dist["skewed"][()]) else 0
+                n_eout = e_out.shape[1]
+                n_mu = mu_out.shape[2]
+                self.sab_n_eout.append(n_eout)
+                self.sab_n_mu.append(n_mu)
+                self.sab_skewed.append(skewed)
+                self.sab_eout_offset.append(len(self.sab_e_out))
+                self.sab_mu_offset.append(len(self.sab_mu_out))
+                self.sab_cont_idx.append(-1)
+                self.sab_e_out.extend(e_out.ravel().tolist())
+                self.sab_mu_out.extend(mu_out.ravel().tolist())
+            elif dtype_str == "incoherent_inelastic":
+                self.sab_n_eout.append(1)
+                self.sab_n_mu.append(1)
+                self.sab_skewed.append(0)
+                self.sab_eout_offset.append(0)
+                self.sab_mu_offset.append(0)
+
+                d_e = np.asarray(dist["energy"][()], dtype=np.float64)
+                eo_ds = dist["energy_out"]
+                eo_data = np.asarray(eo_ds[()], dtype=np.float64)  # (5, n_eo)
+                offsets = np.asarray(eo_ds.attrs["offsets"], dtype=np.int32)
+                mu_data = np.asarray(dist["mu"][()], dtype=np.float64)  # (3, n_mu_tot)
+
+                c_idx = len(self.sab_c_e_start)
+                self.sab_cont_idx.append(c_idx)
+                n_ce = len(d_e)
+                n_eo = eo_data.shape[1]
+                n_mu_tot = mu_data.shape[1]
+                base_eo = len(self.sab_c_eout)
+                base_mu = len(self.sab_c_mu)
+
+                self.sab_c_e_start.append(len(self.sab_c_e_in))
+                self.sab_c_e_count.append(n_ce)
+                self.sab_c_e_in.extend(d_e.tolist())
+
+                for i in range(n_ce):
+                    o0 = int(offsets[i])
+                    o1 = int(offsets[i + 1]) if (i + 1 < n_ce) else n_eo
+                    m0 = int(round(float(eo_data[4, o0])))
+                    m1 = int(round(float(eo_data[4, o0 + 1]))) if (o0 + 1 < n_eo) else n_mu_tot
+                    n_mu_i = max(1, m1 - m0)
+                    self.sab_c_tab_start.append(base_eo + o0)
+                    self.sab_c_tab_count.append(o1 - o0)
+                    self.sab_c_tab_mu_start.append(base_mu + m0)
+                    self.sab_c_tab_nmu.append(n_mu_i)
+
+                self.sab_c_eout.extend(eo_data[0].tolist())
+                self.sab_c_p.extend(eo_data[1].tolist())
+                self.sab_c_c.extend(eo_data[2].tolist())
+                self.sab_c_mu.extend(mu_data[0].tolist())
+            else:
+                raise NotImplementedError(
+                    f"S(a,b) distribution type '{dtype_str}' in {sab_path} is not yet supported."
+                )
             return idx, nuc_names
 
 
@@ -774,11 +850,15 @@ class CompiledCEXS:
     mat_xs_absorption: torch.Tensor # float64 [total_mat_E]
     mat_xs_fission: torch.Tensor    # float64 [total_mat_E]
     mat_xs_nu_fission: torch.Tensor # float64 [total_mat_E]
+    mat_xs_kappa_fission: torch.Tensor  # float64 [total_mat_E] or [1]
+    mat_xs_hl_901: torch.Tensor     # float64 [total_mat_E] or [1]
+    mat_xs_hl_kfiss: torch.Tensor   # float64 [total_mat_E] or [1]
 
     # Nuclide metadata & energy grids
     nuc_awr: torch.Tensor           # float64 [N]
     nuc_kT: torch.Tensor            # float64 [N]
     nuc_fissionable: torch.Tensor   # int32 [N]
+    nuc_fiss_q: torch.Tensor        # float64 [N] (MT=18 q_reaction in eV for kappa-fission)
     nuc_e_start: torch.Tensor       # int32 [N]
     nuc_e_count: torch.Tensor       # int32 [N]
     nuc_log_e_min: torch.Tensor     # float64 [N]
@@ -800,6 +880,8 @@ class CompiledCEXS:
     xs_absorption: torch.Tensor     # float64 [total_E]
     xs_fission: torch.Tensor        # float64 [total_E]
     xs_nu_fission: torch.Tensor     # float64 [total_E]
+    xs_hl_901: torch.Tensor         # float64 [total_E] or [1] (MT=901 eV-barns)
+    xs_hl_qfiss: torch.Tensor       # float64 [total_E] or [1] (fission kerma Q in eV)
 
     # Reaction tables (inelastic + fission)
     rx_mt: torch.Tensor             # int32 [R]
@@ -914,10 +996,24 @@ class CompiledCEXS:
     sab_skewed: torch.Tensor
     sab_eout_offset: torch.Tensor
     sab_mu_offset: torch.Tensor
+    sab_cont_idx: torch.Tensor
     sab_e_in: torch.Tensor
     sab_xs: torch.Tensor
     sab_e_out: torch.Tensor
     sab_mu_out: torch.Tensor
+
+    # Continuous S(alpha, beta) tables (incoherent_inelastic)
+    sab_c_e_start: torch.Tensor
+    sab_c_e_count: torch.Tensor
+    sab_c_e_in: torch.Tensor
+    sab_c_tab_start: torch.Tensor
+    sab_c_tab_count: torch.Tensor
+    sab_c_tab_mu_start: torch.Tensor
+    sab_c_tab_nmu: torch.Tensor
+    sab_c_eout: torch.Tensor
+    sab_c_p: torch.Tensor
+    sab_c_c: torch.Tensor
+    sab_c_mu: torch.Tensor
 
     # Unresolved Resonance Region (URR) probability tables
     urr_e_start: torch.Tensor
@@ -941,11 +1037,14 @@ class CompiledCEXS:
     # Feature flags for Triton dead-code elimination
     has_mat_macro: bool = False
     has_sab: bool = False
+    has_sab_cont: bool = False
     has_urr: bool = False
     has_fission: bool = False
     has_km: bool = False
     has_corr: bool = False
     has_nbody: bool = False
+    has_kappa_fission: bool = False
+    has_heating_local: bool = False
 
 
 def _build_log_hash_table(e_grid: np.ndarray) -> tuple[float, float, np.ndarray]:
@@ -962,10 +1061,28 @@ def _build_log_hash_table(e_grid: np.ndarray) -> tuple[float, float, np.ndarray]
     return log_min, inv_dlog, idxs
 
 
-def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
+def compile_ce_xs(
+    model: openmc.Model,
+    device: torch.device,
+    *,
+    need_heating_local: bool | None = None,
+    need_kappa_fission: bool | None = None,
+) -> CompiledCEXS:
     """Compile all materials, nuclides, reactions, and S(a,b) tables in model to GPU FP64."""
     xml_path = _resolve_cross_sections_xml(model)
     neutron_map, thermal_map = _parse_cross_sections_xml(xml_path)
+
+    # Auto-detect optional extra XS channels from model.tallies if not explicitly passed
+    if need_heating_local is None or need_kappa_fission is None:
+        all_scores: set[str] = set()
+        for t in getattr(model, "tallies", []) or []:
+            all_scores.update(getattr(t, "scores", []) or [])
+        if need_heating_local is None:
+            need_heating_local = "heating-local" in all_scores
+        if need_kappa_fission is None:
+            need_kappa_fission = "kappa-fission" in all_scores
+    need_heating_local = bool(need_heating_local)
+    need_kappa_fission = bool(need_kappa_fission)
 
     # Determine default temperature (OpenMC default: 293.6 K) and URR ptables flag
     temp_cfg = getattr(model.settings, "temperature", None) or {}
@@ -981,44 +1098,85 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
     mat_list = [mat_dict[k] for k in sorted(mat_dict)]
     material_id_to_idx = {m.id: i for i, m in enumerate(mat_list)}
 
-    # Collect unique nuclides and S(a,b) tables
+    # Collect unique nuclides, S(a,b) tables, and per-material temperatures
     mat_densities: list[dict[str, float]] = []
     mat_temps: list[float] = []
     mat_sabs: list[list[tuple[str, float]]] = []
-    nuc_names_set: set[str] = set()
-    sab_names_set: set[str] = set()
+    nuc_names_raw: set[str] = set()
+    sab_names_raw: set[str] = set()
 
     for m in mat_list:
         dens = m.get_nuclide_atom_densities()
         mat_densities.append({str(k): float(v) for k, v in dens.items() if float(v) > 0.0})
-        nuc_names_set.update(mat_densities[-1].keys())
+        nuc_names_raw.update(mat_densities[-1].keys())
         t_m = float(m.temperature) if m.temperature is not None else default_temp_K
         mat_temps.append(t_m)
         sabs = [(str(name), float(frac)) for name, frac in getattr(m, "_sab", [])]
         mat_sabs.append(sabs)
         for sname, _ in sabs:
-            sab_names_set.add(sname)
+            sab_names_raw.add(sname)
 
-    nuc_names = sorted(nuc_names_set)
-    nuclide_name_to_idx = {n: i for i, n in enumerate(nuc_names)}
+    # Probe available kTs once per nuclide / S(a,b) HDF5 file to resolve per-material tkeys
+    nuc_kts_cache: dict[str, dict[str, float]] = {}
+    for nname in sorted(nuc_names_raw):
+        if nname not in neutron_map:
+            raise FileNotFoundError(
+                f"Nuclide '{nname}' not found in {xml_path}."
+            )
+        nuc_kts_cache[nname] = _probe_h5_kts(neutron_map[nname])
 
-    builder = _CEBuilder()
-
-    # Load S(alpha, beta) tables
-    sab_name_to_info: dict[str, tuple[int, set[str]]] = {}
-    for sname in sorted(sab_names_set):
+    sab_kts_cache: dict[str, dict[str, float]] = {}
+    for sname in sorted(sab_names_raw):
         if sname not in thermal_map:
             raise FileNotFoundError(
                 f"Thermal scattering table '{sname}' not found in {xml_path}."
             )
-        sab_idx, target_nucs = builder.add_sab_h5(thermal_map[sname], default_temp_K)
-        sab_name_to_info[sname] = (sab_idx, set(target_nucs))
+        sab_kts_cache[sname] = _probe_h5_kts(thermal_map[sname])
 
-    # Load each nuclide from HDF5
-    n_nucs = len(nuc_names)
+    # Resolve (nuclide, tkey) and (sab, tkey) per material
+    mat_nuc_tkeys: list[dict[str, str]] = []
+    mat_sab_tkeys: list[dict[str, str]] = []
+    nuc_keys_set: set[tuple[str, str]] = set()
+    sab_keys_set: set[tuple[str, str]] = set()
+
+    for m_idx in range(len(mat_list)):
+        t_m = mat_temps[m_idx]
+        nt_map: dict[str, str] = {}
+        for nname in mat_densities[m_idx]:
+            tk, _ = _pick_closest_tkey(nuc_kts_cache[nname], t_m)
+            nt_map[nname] = tk
+            nuc_keys_set.add((nname, tk))
+        mat_nuc_tkeys.append(nt_map)
+
+        st_map: dict[str, str] = {}
+        for sname, _ in mat_sabs[m_idx]:
+            stk, _ = _pick_closest_tkey(sab_kts_cache[sname], t_m)
+            st_map[sname] = stk
+            sab_keys_set.add((sname, stk))
+        mat_sab_tkeys.append(st_map)
+
+    nuc_keys = sorted(nuc_keys_set)
+    nuc_key_to_idx: dict[tuple[str, str], int] = {k: i for i, k in enumerate(nuc_keys)}
+    nuclide_name_to_idx: dict[str, int] = {}
+    for i, (nname, _) in enumerate(nuc_keys):
+        nuclide_name_to_idx.setdefault(nname, i)
+
+    builder = _CEBuilder()
+
+    # Load S(alpha, beta) tables keyed by (sab_name, tkey)
+    sab_key_to_info: dict[tuple[str, str], tuple[int, set[str]]] = {}
+    for sname, stk in sorted(sab_keys_set):
+        sab_idx, target_nucs = builder.add_sab_h5(
+            thermal_map[sname], default_temp_K, tkey_override=stk
+        )
+        sab_key_to_info[(sname, stk)] = (sab_idx, set(target_nucs))
+
+    # Load each (nuclide, tkey) from HDF5
+    n_nucs = len(nuc_keys)
     nuc_awr = np.zeros(max(1, n_nucs), dtype=np.float64)
     nuc_kT = np.full(max(1, n_nucs), 0.025301, dtype=np.float64)
     nuc_fissionable = np.zeros(max(1, n_nucs), dtype=np.int32)
+    nuc_fiss_q = np.zeros(max(1, n_nucs), dtype=np.float64)
     nuc_e_start = np.zeros(max(1, n_nucs), dtype=np.int32)
     nuc_e_count = np.ones(max(1, n_nucs), dtype=np.int32)
     nuc_log_e_min = np.zeros(max(1, n_nucs), dtype=np.float64)
@@ -1040,19 +1198,17 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
     xs_abs_chunks: list[np.ndarray] = []
     xs_fiss_chunks: list[np.ndarray] = []
     xs_nufiss_chunks: list[np.ndarray] = []
+    xs_hl_901_chunks: list[np.ndarray] = []
+    xs_hl_qfiss_chunks: list[np.ndarray] = []
     e_cursor = 0
 
-    for n_idx, nname in enumerate(nuc_names):
-        if nname not in neutron_map:
-            raise FileNotFoundError(
-                f"Nuclide '{nname}' not found in {xml_path}."
-            )
+    for n_idx, (nname, tkey) in enumerate(nuc_keys):
         h5_path = neutron_map[nname]
+        kT_val = nuc_kts_cache[nname][tkey]
         with h5py.File(h5_path, "r") as f:
             root_key = list(f.keys())[0]
             g = f[root_key]
             awr = float(g.attrs["atomic_weight_ratio"])
-            tkey, kT_val = _select_temperature_key(g["kTs"], default_temp_K)
             eg = np.asarray(g["energy"][tkey][()], dtype=np.float64)
             n_e = len(eg)
 
@@ -1069,6 +1225,9 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
             xs_abs = np.zeros(n_e, dtype=np.float64)
             xs_fiss = np.zeros(n_e, dtype=np.float64)
             xs_inel_sum = np.zeros(n_e, dtype=np.float64)
+            xs_hl_901 = np.zeros(n_e, dtype=np.float64) if need_heating_local else None
+            xs_hl_qfiss = np.zeros(n_e, dtype=np.float64) if need_heating_local else None
+            has_mt901 = False
 
             inel_rxs: list[tuple[int, h5py.Group]] = []
             fiss_rxs: list[tuple[int, h5py.Group]] = []
@@ -1077,6 +1236,14 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
             for rk in sorted(rxs_grp.keys()):
                 rx = rxs_grp[rk]
                 mt = int(rx.attrs["mt"])
+                # MT=901 (heating-local) has redundant=1; read before skipping redundant reactions
+                if need_heating_local and mt == 901 and tkey in rx:
+                    xs_ds = rx[tkey]["xs"]
+                    thresh = int(xs_ds.attrs.get("threshold_idx", 0))
+                    vals = np.asarray(xs_ds[()], dtype=np.float64)
+                    end = min(n_e, thresh + len(vals))
+                    xs_hl_901[thresh:end] = vals[: end - thresh]
+                    has_mt901 = True
                 redundant = int(rx.attrs.get("redundant", 0))
                 if redundant != 0:
                     continue
@@ -1103,10 +1270,27 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
                     xs_inel_sum[thresh:end] += vals[: end - thresh]
                     inel_rxs.append((mt, rx))
 
-            # Build nu-fission cross section
+            # Build nu-fission cross section, kappa-fission Q-value, and fission kerma Q(E)
             xs_nufiss = np.zeros(n_e, dtype=np.float64)
             if fiss_rxs:
+                fiss_rxs.sort(key=lambda item: item[0])
                 nuc_fissionable[n_idx] = 1
+                first_frx = fiss_rxs[0][1]
+                if "q_reaction" in first_frx.attrs:
+                    nuc_fiss_q[n_idx] = float(first_frx.attrs["q_reaction"])
+                elif "Q_value" in first_frx.attrs:
+                    nuc_fiss_q[n_idx] = float(first_frx.attrs["Q_value"])
+
+                if need_heating_local and has_mt901 and "fission_energy_release" in g:
+                    fer = g["fission_energy_release"]
+                    if all(k in fer for k in ("fragments", "betas", "prompt_photons", "delayed_photons")):
+                        xs_hl_qfiss = (
+                            _eval_h5_func1d_np(fer["fragments"], eg)
+                            + _eval_h5_func1d_np(fer["betas"], eg)
+                            + _eval_h5_func1d_np(fer["prompt_photons"], eg)
+                            + _eval_h5_func1d_np(fer["delayed_photons"], eg)
+                        )
+
                 if "total_nu" in g and "yield" in g["total_nu"]:
                     tn_ds = g["total_nu"]["yield"]
                     tn_f, tn_c = builder.add_func1d_h5(tn_ds)
@@ -1117,7 +1301,6 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
                 else:
                     # Fallback: sum yields from fission reaction products
                     nu_vals = np.zeros(n_e, dtype=np.float64)
-                    _, first_frx = fiss_rxs[0]
                     for pk in sorted(first_frx.keys()):
                         if pk.startswith("product_") and first_frx[pk].attrs.get("particle") == b"neutron":
                             nu_vals += _eval_h5_func1d_np(first_frx[pk]["yield"], eg)
@@ -1230,6 +1413,9 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
             xs_abs_chunks.append(xs_abs)
             xs_fiss_chunks.append(xs_fiss)
             xs_nufiss_chunks.append(xs_nufiss)
+            if need_heating_local:
+                xs_hl_901_chunks.append(xs_hl_901)
+                xs_hl_qfiss_chunks.append(xs_hl_qfiss)
             nuc_xs_proxy[n_idx] = (
                 0.7 * float(np.interp(0.0253, eg, xs_tot))
                 + 0.3 * float(np.interp(1.0e6, eg, xs_tot))
@@ -1261,6 +1447,9 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
     mat_abs_chunks: list[np.ndarray] = []
     mat_fiss_chunks: list[np.ndarray] = []
     mat_nuf_chunks: list[np.ndarray] = []
+    mat_kf_chunks: list[np.ndarray] = []
+    mat_hl901_chunks: list[np.ndarray] = []
+    mat_hlkf_chunks: list[np.ndarray] = []
     mat_e_cursor = 0
 
     if device.type == "cuda":
@@ -1269,21 +1458,24 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
     else:
         macro_budget_bytes = 512 * 1024 * 1024
     macro_used_bytes = 0
+    n_macro_channels = 5 + (1 if need_kappa_fission else 0) + (2 if need_heating_local else 0)
 
     for m_idx in range(n_mats):
         mat_nuc_start[m_idx] = len(mat_nuc_idx_list)
         mat_kT_arr[m_idx] = mat_temps[m_idx] * K_BOLTZMANN_EV_K
-        # Map nuclide name -> (sab_idx, frac) for this material
+        # Map nuclide name -> (sab_idx, frac) for this material at its temperature
         local_sab: dict[str, tuple[int, float]] = {}
         for sname, sfrac in mat_sabs[m_idx]:
-            s_idx, target_nucs = sab_name_to_info[sname]
+            stk = mat_sab_tkeys[m_idx][sname]
+            s_idx, target_nucs = sab_key_to_info[(sname, stk)]
             for tn in target_nucs:
                 local_sab[tn] = (s_idx, sfrac)
 
         # Sort nuclides by descending macroscopic weight proxy (dominant scatterers first)
+        nt_map = mat_nuc_tkeys[m_idx]
         sorted_items = sorted(
             mat_densities[m_idx].items(),
-            key=lambda kv: (-kv[1] * nuc_xs_proxy[nuclide_name_to_idx[kv[0]]], kv[0]),
+            key=lambda kv: (-kv[1] * nuc_xs_proxy[nuc_key_to_idx[(kv[0], nt_map[kv[0]])]], kv[0]),
         )
 
         fiss_flag = 0
@@ -1291,7 +1483,7 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
         u_emin = 1.0e30
         u_emax = -1.0
         for nname, dens in sorted_items:
-            ni = nuclide_name_to_idx[nname]
+            ni = nuc_key_to_idx[(nname, nt_map[nname])]
             mat_nuc_idx_list.append(ni)
             mat_nuc_dens_list.append(dens)
             if nname in local_sab:
@@ -1327,12 +1519,15 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
                     grid_parts.append(s_ein[s_ein < s_emax])
                     grid_parts.append(np.array([np.nextafter(s_emax, 0.0), s_emax], dtype=np.float64))
             u_grid = np.unique(np.concatenate(grid_parts))
-            est_bytes = int(len(u_grid)) * 5 * 8
+            est_bytes = int(len(u_grid)) * n_macro_channels * 8
             if len(u_grid) >= 2 and (macro_used_bytes + est_bytes) <= macro_budget_bytes:
                 m_tot = np.zeros(len(u_grid), dtype=np.float64)
                 m_abs = np.zeros(len(u_grid), dtype=np.float64)
                 m_fiss = np.zeros(len(u_grid), dtype=np.float64)
                 m_nuf = np.zeros(len(u_grid), dtype=np.float64)
+                m_kf = np.zeros(len(u_grid), dtype=np.float64) if need_kappa_fission else None
+                m_hl901 = np.zeros(len(u_grid), dtype=np.float64) if need_heating_local else None
+                m_hlkf = np.zeros(len(u_grid), dtype=np.float64) if need_heating_local else None
                 for ni, dens, s_idx, sfrac in m_items_compiled:
                     ng = e_grid_chunks[ni]
                     xt = np.interp(u_grid, ng, xs_tot_chunks[ni])
@@ -1354,6 +1549,12 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
                     m_abs += dens * xab
                     m_fiss += dens * xfi
                     m_nuf += dens * xnf
+                    if need_kappa_fission and nuc_fiss_q[ni] != 0.0:
+                        m_kf += (dens * float(nuc_fiss_q[ni])) * xfi
+                    if need_heating_local:
+                        m_hl901 += dens * np.interp(u_grid, ng, xs_hl_901_chunks[ni])
+                        if nuc_fissionable[ni]:
+                            m_hlkf += dens * np.interp(u_grid, ng, xs_hl_qfiss_chunks[ni] * xs_fiss_chunks[ni])
 
                 mlmin, midlog, mhtab = _build_log_hash_table(u_grid)
                 mat_has_macro[m_idx] = 1
@@ -1367,6 +1568,11 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
                 mat_abs_chunks.append(m_abs)
                 mat_fiss_chunks.append(m_fiss)
                 mat_nuf_chunks.append(m_nuf)
+                if need_kappa_fission:
+                    mat_kf_chunks.append(m_kf)
+                if need_heating_local:
+                    mat_hl901_chunks.append(m_hl901)
+                    mat_hlkf_chunks.append(m_hlkf)
                 mat_e_cursor += len(u_grid)
                 macro_used_bytes += est_bytes
 
@@ -1390,12 +1596,37 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
     xs_abs_all = np.concatenate(xs_abs_chunks) if xs_abs_chunks else np.zeros(2, dtype=np.float64)
     xs_fiss_all = np.concatenate(xs_fiss_chunks) if xs_fiss_chunks else np.zeros(2, dtype=np.float64)
     xs_nufiss_all = np.concatenate(xs_nufiss_chunks) if xs_nufiss_chunks else np.zeros(2, dtype=np.float64)
+    xs_hl_901_all = (
+        np.concatenate(xs_hl_901_chunks)
+        if (need_heating_local and xs_hl_901_chunks)
+        else np.zeros(1, dtype=np.float64)
+    )
+    xs_hl_qfiss_all = (
+        np.concatenate(xs_hl_qfiss_chunks)
+        if (need_heating_local and xs_hl_qfiss_chunks)
+        else np.zeros(1, dtype=np.float64)
+    )
 
     mat_e_all = np.concatenate(mat_e_chunks) if mat_e_chunks else np.array([1e-5, 2e7], dtype=np.float64)
     mat_tot_all = np.concatenate(mat_tot_chunks) if mat_tot_chunks else np.zeros(2, dtype=np.float64)
     mat_abs_all = np.concatenate(mat_abs_chunks) if mat_abs_chunks else np.zeros(2, dtype=np.float64)
     mat_fiss_all = np.concatenate(mat_fiss_chunks) if mat_fiss_chunks else np.zeros(2, dtype=np.float64)
     mat_nuf_all = np.concatenate(mat_nuf_chunks) if mat_nuf_chunks else np.zeros(2, dtype=np.float64)
+    mat_kf_all = (
+        np.concatenate(mat_kf_chunks)
+        if (need_kappa_fission and mat_kf_chunks)
+        else np.zeros(1, dtype=np.float64)
+    )
+    mat_hl901_all = (
+        np.concatenate(mat_hl901_chunks)
+        if (need_heating_local and mat_hl901_chunks)
+        else np.zeros(1, dtype=np.float64)
+    )
+    mat_hlkf_all = (
+        np.concatenate(mat_hlkf_chunks)
+        if (need_heating_local and mat_hlkf_chunks)
+        else np.zeros(1, dtype=np.float64)
+    )
 
     return CompiledCEXS(
         n_materials=n_mats,
@@ -1424,9 +1655,13 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
         mat_xs_absorption=_tf(mat_abs_all),
         mat_xs_fission=_tf(mat_fiss_all),
         mat_xs_nu_fission=_tf(mat_nuf_all),
+        mat_xs_kappa_fission=_tf(mat_kf_all),
+        mat_xs_hl_901=_tf(mat_hl901_all),
+        mat_xs_hl_kfiss=_tf(mat_hlkf_all),
         nuc_awr=_tf(nuc_awr, 1.0),
         nuc_kT=_tf(nuc_kT, 0.025301),
         nuc_fissionable=_ti(nuc_fissionable),
+        nuc_fiss_q=_tf(nuc_fiss_q),
         nuc_e_start=_ti(nuc_e_start),
         nuc_e_count=_ti(nuc_e_count, 1),
         nuc_log_e_min=_tf(nuc_log_e_min),
@@ -1446,6 +1681,8 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
         xs_absorption=_tf(xs_abs_all),
         xs_fission=_tf(xs_fiss_all),
         xs_nu_fission=_tf(xs_nufiss_all),
+        xs_hl_901=_tf(xs_hl_901_all),
+        xs_hl_qfiss=_tf(xs_hl_qfiss_all),
         rx_mt=_ti(builder.rx_mt),
         rx_cm=_ti(builder.rx_cm),
         rx_q=_tf(builder.rx_q),
@@ -1539,10 +1776,22 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
         sab_skewed=_ti(builder.sab_skewed),
         sab_eout_offset=_ti(builder.sab_eout_offset),
         sab_mu_offset=_ti(builder.sab_mu_offset),
+        sab_cont_idx=_ti(builder.sab_cont_idx, -1),
         sab_e_in=_tf(builder.sab_e_in),
         sab_xs=_tf(builder.sab_xs),
         sab_e_out=_tf(builder.sab_e_out),
         sab_mu_out=_tf(builder.sab_mu_out),
+        sab_c_e_start=_ti(builder.sab_c_e_start),
+        sab_c_e_count=_ti(builder.sab_c_e_count, 1),
+        sab_c_e_in=_tf(builder.sab_c_e_in),
+        sab_c_tab_start=_ti(builder.sab_c_tab_start),
+        sab_c_tab_count=_ti(builder.sab_c_tab_count, 1),
+        sab_c_tab_mu_start=_ti(builder.sab_c_tab_mu_start),
+        sab_c_tab_nmu=_ti(builder.sab_c_tab_nmu, 1),
+        sab_c_eout=_tf(builder.sab_c_eout),
+        sab_c_p=_tf(builder.sab_c_p),
+        sab_c_c=_tf(builder.sab_c_c, 1.0),
+        sab_c_mu=_tf(builder.sab_c_mu),
         urr_e_start=_ti(builder.urr_e_start),
         urr_e_count=_ti(builder.urr_e_count, 1),
         urr_n_cdf=_ti(builder.urr_n_cdf, 1),
@@ -1562,9 +1811,12 @@ def compile_ce_xs(model: openmc.Model, device: torch.device) -> CompiledCEXS:
         urr_inel_xs=_tf(builder.urr_inel_xs),
         has_mat_macro=bool(np.any(mat_has_macro != 0)),
         has_sab=(len(builder.sab_e_max) > 0),
+        has_sab_cont=(len(builder.sab_c_e_start) > 0),
         has_urr=(len(builder.urr_e_start) > 0),
         has_fission=bool(np.any(nuc_fissionable != 0)),
         has_km=(len(builder.km_e_start) > 0),
         has_corr=(len(builder.corr_e_start) > 0),
         has_nbody=(len(builder.nbody_n) > 0),
+        has_kappa_fission=need_kappa_fission,
+        has_heating_local=need_heating_local,
     )

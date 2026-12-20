@@ -28,6 +28,18 @@ from .kernels import (
     _splitmix64_seed,
 )
 
+from .tallies_ir import (
+    EST_SURFACE as _EST_SURFACE,
+    SCORE_CURRENT as _SCORE_CURRENT,
+    SCORE_HEATING_LOCAL as _SCORE_HEATING_LOCAL,
+    SCORE_KAPPA_FISSION as _SCORE_KAPPA_FISSION,
+)
+
+EST_SURFACE = tl.constexpr(_EST_SURFACE)
+SCORE_HEATING_LOCAL = tl.constexpr(_SCORE_HEATING_LOCAL)
+SCORE_KAPPA_FISSION = tl.constexpr(_SCORE_KAPPA_FISSION)
+SCORE_CURRENT = tl.constexpr(_SCORE_CURRENT)
+
 # Particle state codes between advance & collision kernels
 STATE_ACTIVE = tl.constexpr(0)
 STATE_COLLIDE = tl.constexpr(1)
@@ -327,16 +339,19 @@ def _ce_eval_nuc_xs(
     nuc_e_start_ptr, nuc_e_count_ptr,
     nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
     e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+    nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr, keff_hl,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
     urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
     urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
     urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
     HAS_URR: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
+    HAS_HEATING_LOCAL: tl.constexpr,
 ):
-    """Evaluate 5-channel microscopic cross sections for nuclide nidx at energy E.
+    """Evaluate microscopic cross sections for nuclide nidx at energy E.
 
-    Returns (xs_t, xs_el, xs_abs, xs_fiss, xs_nufiss, i_loc, f_interp).
+    Returns (xs_t, xs_el, xs_abs, xs_fiss, xs_nufiss, xs_hl, xs_kf, i_loc, f_interp).
     """
     n_safe = tl.where(active, nidx, 0)
     e_start = tl.load(nuc_e_start_ptr + n_safe, mask=active, other=0)
@@ -499,17 +514,31 @@ def _ce_eval_nuc_xs(
                 xs_t = tl.where(in_urr, u_el + u_inel + u_ng + u_fi, xs_t)
                 xs_nuf = tl.where(in_urr, u_nf, xs_nuf)
 
-    return xs_t, xs_el, xs_abs, xs_fiss, xs_nuf, i_loc, f
+    xs_kf = tl.zeros_like(E)
+    if HAS_KAPPA_FISSION:
+        fq = tl.load(nuc_fiss_q_ptr + n_safe, mask=active, other=0.0)
+        xs_kf = fq * xs_fiss
+
+    xs_hl = tl.zeros_like(E)
+    if HAS_HEATING_LOCAL:
+        hl901 = omf * tl.load(xs_hl_901_ptr + g0, mask=active, other=0.0) + f * tl.load(xs_hl_901_ptr + g1, mask=active, other=0.0)
+        hl_q = omf * tl.load(xs_hl_qfiss_ptr + g0, mask=active, other=0.0) + f * tl.load(xs_hl_qfiss_ptr + g1, mask=active, other=0.0)
+        # Eigenvalue kerma re-weighting (matches OpenMC tally_scoring.cpp:545-564):
+        # xs = keff * (xs_901 - q_fiss * micro.fission) + q_fiss * micro.fission
+        xs_hl = keff_hl * hl901 + (1.0 - keff_hl) * (hl_q * xs_fiss)
+
+    return xs_t, xs_el, xs_abs, xs_fiss, xs_nuf, xs_hl, xs_kf, i_loc, f
 
 
 @triton.jit
 def _ce_eval_mat_xs(
-    mat_idx, E, urr_seed, active,
+    mat_idx, E, urr_seed, active, keff_hl,
     mat_nuc_start_ptr, mat_nuc_count_ptr,
     mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
     nuc_e_start_ptr, nuc_e_count_ptr,
     nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
     e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+    nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
     sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
@@ -518,8 +547,10 @@ def _ce_eval_mat_xs(
     urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
     HAS_SAB: tl.constexpr,
     HAS_URR: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
+    HAS_HEATING_LOCAL: tl.constexpr,
 ):
-    """Evaluate 5-channel macroscopic cross sections (cm^-1) for material mat_idx at energy E."""
+    """Evaluate macroscopic cross sections (cm^-1) for material mat_idx at energy E."""
     valid = active & (mat_idx >= 0)
     m_safe = tl.where(valid, mat_idx, 0)
     n_start = tl.load(mat_nuc_start_ptr + m_safe, mask=valid, other=0)
@@ -530,6 +561,8 @@ def _ce_eval_mat_xs(
     sig_abs = tl.zeros_like(E)
     sig_fiss = tl.zeros_like(E)
     sig_nuf = tl.zeros_like(E)
+    sig_hl = tl.zeros_like(E)
+    sig_kf = tl.zeros_like(E)
 
     j = tl.zeros(E.shape, dtype=tl.int32)
     lm = valid & (j < n_count)
@@ -537,17 +570,18 @@ def _ce_eval_mat_xs(
         slot = n_start + j
         nidx = tl.load(mat_nuc_idx_ptr + slot, mask=lm, other=0)
         dens = tl.load(mat_nuc_dens_ptr + slot, mask=lm, other=0.0)
-        xt, xel, xab, xfi, xnf, _, _ = _ce_eval_nuc_xs(
+        xt, xel, xab, xfi, xnf, xhl, xkf, _, _ = _ce_eval_nuc_xs(
             nidx, E, urr_seed, lm,
             nuc_e_start_ptr, nuc_e_count_ptr,
             nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
             e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+            nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr, keff_hl,
             nuc_urr_idx_ptr,
             urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
             urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
             urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
             urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-            HAS_URR,
+            HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
         )
         if HAS_SAB:
             sidx = tl.load(mat_nuc_sab_idx_ptr + slot, mask=lm, other=-1)
@@ -570,24 +604,30 @@ def _ce_eval_mat_xs(
         sig_abs = tl.where(lm, sig_abs + dens * xab, sig_abs)
         sig_fiss = tl.where(lm, sig_fiss + dens * xfi, sig_fiss)
         sig_nuf = tl.where(lm, sig_nuf + dens * xnf, sig_nuf)
+        if HAS_HEATING_LOCAL:
+            sig_hl = tl.where(lm, sig_hl + dens * xhl, sig_hl)
+        if HAS_KAPPA_FISSION:
+            sig_kf = tl.where(lm, sig_kf + dens * xkf, sig_kf)
         j = j + 1
         lm = valid & (j < n_count)
 
-    return sig_t, sig_el, sig_abs, sig_fiss, sig_nuf
+    return sig_t, sig_el, sig_abs, sig_fiss, sig_nuf, sig_hl, sig_kf
 
 
 @triton.jit
 def _ce_eval_mat_xs_fast(
-    mat_idx, E, urr_seed, active,
+    mat_idx, E, urr_seed, active, keff_hl,
     mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
     mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
     mat_urr_emin_ptr, mat_urr_emax_ptr,
     mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
+    mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
     mat_nuc_start_ptr, mat_nuc_count_ptr,
     mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
     nuc_e_start_ptr, nuc_e_count_ptr,
     nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
     e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+    nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
     sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
@@ -597,13 +637,17 @@ def _ce_eval_mat_xs_fast(
     HAS_MAT_MACRO: tl.constexpr,
     HAS_SAB: tl.constexpr,
     HAS_URR: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
+    HAS_HEATING_LOCAL: tl.constexpr,
 ):
-    """Evaluate 4-channel macroscopic XS using 1-lookup unionized table with URR-window fallback."""
+    """Evaluate macroscopic XS using 1-lookup unionized table with URR-window fallback."""
     valid = active & (mat_idx >= 0)
     sig_t = tl.zeros_like(E)
     sig_abs = tl.zeros_like(E)
     sig_fiss = tl.zeros_like(E)
     sig_nuf = tl.zeros_like(E)
+    sig_hl = tl.zeros_like(E)
+    sig_kf = tl.zeros_like(E)
 
     if HAS_MAT_MACRO:
         m_safe = tl.where(valid, mat_idx, 0)
@@ -675,46 +719,59 @@ def _ce_eval_mat_xs_fast(
             sig_abs = tl.where(use_fast, sa_f, sig_abs)
             sig_fiss = tl.where(use_fast, sf_f, sig_fiss)
             sig_nuf = tl.where(use_fast, snf_f, sig_nuf)
+            if HAS_KAPPA_FISSION:
+                skf_f = omf * tl.load(mat_xs_kf_ptr + g0, mask=use_fast, other=0.0) + f * tl.load(mat_xs_kf_ptr + g1, mask=use_fast, other=0.0)
+                sig_kf = tl.where(use_fast, skf_f, sig_kf)
+            if HAS_HEATING_LOCAL:
+                hl901_f = omf * tl.load(mat_xs_hl_901_ptr + g0, mask=use_fast, other=0.0) + f * tl.load(mat_xs_hl_901_ptr + g1, mask=use_fast, other=0.0)
+                hlkf_f = omf * tl.load(mat_xs_hl_kfiss_ptr + g0, mask=use_fast, other=0.0) + f * tl.load(mat_xs_hl_kfiss_ptr + g1, mask=use_fast, other=0.0)
+                sig_hl = tl.where(use_fast, keff_hl * hl901_f + (1.0 - keff_hl) * hlkf_f, sig_hl)
 
         use_slow = valid & (~use_fast)
         if tl.sum(use_slow.to(tl.int32), axis=0) > 0:
-            st_s, _, sa_s, sf_s, snf_s = _ce_eval_mat_xs(
-                mat_idx, E, urr_seed, use_slow,
+            st_s, _, sa_s, sf_s, snf_s, shl_s, skf_s = _ce_eval_mat_xs(
+                mat_idx, E, urr_seed, use_slow, keff_hl,
                 mat_nuc_start_ptr, mat_nuc_count_ptr,
                 mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
                 nuc_e_start_ptr, nuc_e_count_ptr,
                 nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
                 e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+                nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
                 sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
                 nuc_urr_idx_ptr,
                 urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
                 urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
                 urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
                 urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-                HAS_SAB, HAS_URR,
+                HAS_SAB, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
             )
             sig_t = tl.where(use_slow, st_s, sig_t)
             sig_abs = tl.where(use_slow, sa_s, sig_abs)
             sig_fiss = tl.where(use_slow, sf_s, sig_fiss)
             sig_nuf = tl.where(use_slow, snf_s, sig_nuf)
+            if HAS_HEATING_LOCAL:
+                sig_hl = tl.where(use_slow, shl_s, sig_hl)
+            if HAS_KAPPA_FISSION:
+                sig_kf = tl.where(use_slow, skf_s, sig_kf)
     else:
-        sig_t, _, sig_abs, sig_fiss, sig_nuf = _ce_eval_mat_xs(
-            mat_idx, E, urr_seed, valid,
+        sig_t, _, sig_abs, sig_fiss, sig_nuf, sig_hl, sig_kf = _ce_eval_mat_xs(
+            mat_idx, E, urr_seed, valid, keff_hl,
             mat_nuc_start_ptr, mat_nuc_count_ptr,
             mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
             nuc_e_start_ptr, nuc_e_count_ptr,
             nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
             e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+            nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
             sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
             nuc_urr_idx_ptr,
             urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
             urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
             urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
             urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-            HAS_SAB, HAS_URR,
+            HAS_SAB, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
         )
 
-    return sig_t, sig_abs, sig_fiss, sig_nuf
+    return sig_t, sig_abs, sig_fiss, sig_nuf, sig_hl, sig_kf
 
 
 # ==============================================================================
@@ -888,7 +945,11 @@ def _ce_apply_ww(
 
 
 @triton.jit
-def _ce_score_val_for_code(sc, flux_val, sig_t, sig_abs, sig_fiss, sig_nufiss, is_void):
+def _ce_score_val_for_code(
+    sc, flux_val, sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
+    HAS_HEATING_LOCAL: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
+):
     """Map score code to tally contribution (flux_val = d_step * wgt * efunc_mult, or wgt/sig_t)."""
     sig_sc = sig_t - sig_abs
     val = tl.where(sc == SCORE_FLUX, flux_val, 0.0)
@@ -897,14 +958,20 @@ def _ce_score_val_for_code(sc, flux_val, sig_t, sig_abs, sig_fiss, sig_nufiss, i
     val = tl.where(sc == SCORE_ABSORPTION, tl.where(is_void, 0.0, flux_val * sig_abs), val)
     val = tl.where(sc == SCORE_SCATTER, tl.where(is_void, 0.0, flux_val * sig_sc), val)
     val = tl.where(sc == SCORE_TOTAL, tl.where(is_void, 0.0, flux_val * sig_t), val)
+    if HAS_HEATING_LOCAL:
+        val = tl.where(sc == SCORE_HEATING_LOCAL, tl.where(is_void, 0.0, flux_val * sig_hl), val)
+    if HAS_KAPPA_FISSION:
+        val = tl.where(sc == SCORE_KAPPA_FISSION, tl.where(is_void, 0.0, flux_val * sig_kf), val)
     return val
 
 
 @triton.jit
 def _ce_emit_scores(
-    active, base_bin, flux_val, sig_t, sig_abs, sig_fiss, sig_nufiss, is_void,
+    active, base_bin, flux_val, sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
     t_off, t_nvals, t_stripes, t_nsc, t_scs, stripe_seed,
     tally_score_codes_ptr, tally_batch_buf_ptr,
+    HAS_HEATING_LOCAL: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
 ):
     """Atomic-add all score bins for one tally and one filter bin."""
     stripe = stripe_seed & (t_stripes - 1)
@@ -912,7 +979,10 @@ def _ce_emit_scores(
     si = 0
     while si < t_nsc:
         sc = tl.load(tally_score_codes_ptr + t_scs + si)
-        val = _ce_score_val_for_code(sc, flux_val, sig_t, sig_abs, sig_fiss, sig_nufiss, is_void)
+        val = _ce_score_val_for_code(
+            sc, flux_val, sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
+            HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
+        )
         tl.atomic_add(tally_batch_buf_ptr + s_base + si, val, mask=active & (val != 0.0))
         si = si + 1
 
@@ -921,7 +991,7 @@ def _ce_emit_scores(
 def _ce_score_cyl_mesh(
     active, cm_idx, mesh_stride, base_fbin,
     x0, y0, z0, ux, uy, uz, d_step, wgt_mult,
-    sig_t, sig_abs, sig_fiss, sig_nufiss, is_void,
+    sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
     t_off, t_nvals, t_stripes, t_nsc, t_scs, stripe_seed,
     cyl_nr_ptr, cyl_nphi_ptr, cyl_nz_ptr,
     cyl_ox_ptr, cyl_oy_ptr, cyl_oz_ptr,
@@ -929,6 +999,8 @@ def _ce_score_cyl_mesh(
     cyl_r_grid_ptr, cyl_phi_grid_ptr, cyl_z_grid_ptr,
     tally_score_codes_ptr, tally_batch_buf_ptr,
     INF_DIST: tl.constexpr,
+    HAS_HEATING_LOCAL: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
 ):
     """Exact ray-segment traversal across a CylindricalMesh (r, phi, z)."""
     nr = tl.load(cyl_nr_ptr + cm_idx)
@@ -1071,9 +1143,10 @@ def _ce_score_cyl_mesh(
         fbin = base_fbin + mbin * mesh_stride
         _ce_emit_scores(
             score_m, fbin, dt * wgt_mult,
-            sig_t, sig_abs, sig_fiss, sig_nufiss, is_void,
+            sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
             t_off, t_nvals, t_stripes, t_nsc, t_scs, stripe_seed,
             tally_score_codes_ptr, tally_batch_buf_ptr,
+            HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
         )
 
         t_cur = t_cur + tl.maximum(dt, 1.0e-12)
@@ -1085,7 +1158,7 @@ def _ce_score_cyl_mesh(
 def _ce_score_reg_mesh(
     active, m_idx, mesh_stride, base_fbin,
     x0, y0, z0, ux, uy, uz, inv_ux, inv_uy, inv_uz, d_step, wgt_mult,
-    sig_t, sig_abs, sig_fiss, sig_nufiss, is_void,
+    sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
     t_off, t_nvals, t_stripes, t_nsc, t_scs, stripe_seed,
     mesh_nx_ptr, mesh_ny_ptr, mesh_nz_ptr,
     mesh_llx_ptr, mesh_lly_ptr, mesh_llz_ptr,
@@ -1095,6 +1168,8 @@ def _ce_score_reg_mesh(
     mesh_zunb_ptr,
     tally_score_codes_ptr, tally_batch_buf_ptr,
     INF_DIST: tl.constexpr,
+    HAS_HEATING_LOCAL: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
 ):
     """Exact 3D DDA traversal across a RegularMesh for tracklength scoring."""
     nx = tl.load(mesh_nx_ptr + m_idx)
@@ -1163,9 +1238,10 @@ def _ce_score_reg_mesh(
         fbin = base_fbin + mbin * mesh_stride
         _ce_emit_scores(
             in_vox, fbin, dt * wgt_mult,
-            sig_t, sig_abs, sig_fiss, sig_nufiss, is_void,
+            sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
             t_off, t_nvals, t_stripes, t_nsc, t_scs, stripe_seed,
             tally_score_codes_ptr, tally_batch_buf_ptr,
+            HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
         )
         t_cur = t_next
         go_x = trv & (t_max_x <= t_max_y) & (t_max_x <= t_max_z)
@@ -1186,7 +1262,7 @@ def _ce_score_tallies(
     active, target_est: tl.constexpr,
     x0, y0, z0, ux, uy, uz, inv_ux, inv_uy, inv_uz,
     d_step, E, wgt, cell_idx, mat_idx, univ_idx,
-    sig_t, sig_abs, sig_fiss, sig_nufiss,
+    sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf,
     stripe_seed,
     n_tallies,
     n_cells, n_mats, n_univs,
@@ -1215,6 +1291,8 @@ def _ce_score_tallies(
     HAS_REG_MESH: tl.constexpr,
     HAS_CYL_MESH: tl.constexpr,
     HAS_EFUNC: tl.constexpr,
+    HAS_HEATING_LOCAL: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
 ):
     """Score all CE tallies matching target_est (EST_TRACKLENGTH or EST_COLLISION)."""
     is_void = mat_idx < 0
@@ -1304,9 +1382,10 @@ def _ce_score_tallies(
                             flux_v = tl.where(sig_t > 0.0, wgt_mult / tl.where(sig_t > 0.0, sig_t, 1.0), 0.0)
                         _ce_emit_scores(
                             tm, fbin, flux_v,
-                            sig_t, sig_abs, sig_fiss, sig_nufiss, is_void,
+                            sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
                             t_off, t_nvals, t_stripes, t_nsc, t_scs, stripe_seed,
                             tally_score_codes_ptr, tally_batch_buf_ptr,
+                            HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
                         )
                     else:
                         if HAS_REG_MESH:
@@ -1315,7 +1394,7 @@ def _ce_score_tallies(
                                     _ce_score_reg_mesh(
                                         tm, t_midx, t_mstr, fbin,
                                         x0, y0, z0, ux, uy, uz, inv_ux, inv_uy, inv_uz, d_step, wgt_mult,
-                                        sig_t, sig_abs, sig_fiss, sig_nufiss, is_void,
+                                        sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
                                         t_off, t_nvals, t_stripes, t_nsc, t_scs, stripe_seed,
                                         mesh_nx_ptr, mesh_ny_ptr, mesh_nz_ptr,
                                         mesh_llx_ptr, mesh_lly_ptr, mesh_llz_ptr,
@@ -1323,7 +1402,7 @@ def _ce_score_tallies(
                                         mesh_wx_ptr, mesh_wy_ptr, mesh_wz_ptr,
                                         mesh_iwx_ptr, mesh_iwy_ptr, mesh_iwz_ptr, mesh_zunb_ptr,
                                         tally_score_codes_ptr, tally_batch_buf_ptr,
-                                        INF_DIST,
+                                        INF_DIST, HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
                                     )
                                 else:
                                     # Collision point lookup in RegularMesh
@@ -1345,9 +1424,10 @@ def _ce_score_tallies(
                                     flux_v = tl.where(sig_t > 0.0, wgt_mult / tl.where(sig_t > 0.0, sig_t, 1.0), 0.0)
                                     _ce_emit_scores(
                                         in_m, fbin + mbin * t_mstr, flux_v,
-                                        sig_t, sig_abs, sig_fiss, sig_nufiss, is_void,
+                                        sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
                                         t_off, t_nvals, t_stripes, t_nsc, t_scs, stripe_seed,
                                         tally_score_codes_ptr, tally_batch_buf_ptr,
+                                        HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
                                     )
                         if HAS_CYL_MESH:
                             if t_mtype == MESH_CYLINDRICAL:
@@ -1355,14 +1435,14 @@ def _ce_score_tallies(
                                     _ce_score_cyl_mesh(
                                         tm, t_midx, t_mstr, fbin,
                                         x0, y0, z0, ux, uy, uz, d_step, wgt_mult,
-                                        sig_t, sig_abs, sig_fiss, sig_nufiss, is_void,
+                                        sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
                                         t_off, t_nvals, t_stripes, t_nsc, t_scs, stripe_seed,
                                         cyl_nr_ptr, cyl_nphi_ptr, cyl_nz_ptr,
                                         cyl_ox_ptr, cyl_oy_ptr, cyl_oz_ptr,
                                         cyl_r_start_ptr, cyl_phi_start_ptr, cyl_z_start_ptr,
                                         cyl_r_grid_ptr, cyl_phi_grid_ptr, cyl_z_grid_ptr,
                                         tally_score_codes_ptr, tally_batch_buf_ptr,
-                                        INF_DIST,
+                                        INF_DIST, HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
                                     )
                                 else:
                                     # Collision point lookup in CylindricalMesh
@@ -1395,10 +1475,139 @@ def _ce_score_tallies(
                                     flux_v = tl.where(sig_t > 0.0, wgt_mult / tl.where(sig_t > 0.0, sig_t, 1.0), 0.0)
                                     _ce_emit_scores(
                                         in_m, fbin + mbin * t_mstr, flux_v,
-                                        sig_t, sig_abs, sig_fiss, sig_nufiss, is_void,
+                                        sig_t, sig_abs, sig_fiss, sig_nufiss, sig_hl, sig_kf, is_void,
                                         t_off, t_nvals, t_stripes, t_nsc, t_scs, stripe_seed,
                                         tally_score_codes_ptr, tally_batch_buf_ptr,
+                                        HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
                                     )
+        ti = ti + 1
+
+
+@triton.jit
+def _ce_score_surface_tallies(
+    active, surf_idx, ux, uy, uz, nx, ny, nz, E, wgt,
+    cell_idx, mat_idx, univ_idx,
+    stripe_seed,
+    n_tallies, n_cells, n_mats, n_univs, n_surfs,
+    tally_est_ptr, tally_buf_off_ptr, tally_n_vals_ptr, tally_stripes_ptr,
+    tally_n_scores_ptr, tally_score_start_ptr, tally_score_codes_ptr,
+    tally_ce_e_idx_ptr, tally_e_stride_ptr, tally_efunc_idx_ptr,
+    tally_pfilt_bin_ptr, tally_pfilt_stride_ptr,
+    tally_cell_idx_ptr, tally_cell_stride_ptr,
+    tally_mat_idx_ptr, tally_mat_stride_ptr,
+    tally_univ_idx_ptr, tally_univ_stride_ptr,
+    tally_surf_idx_ptr, tally_surf_stride_ptr,
+    ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
+    efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
+    cell_lut_ptr, mat_lut_ptr, univ_lut_ptr, surf_lut_ptr,
+    tally_batch_buf_ptr,
+    HAS_EFUNC: tl.constexpr,
+):
+    """Score surface current and surface flux tallies (matches OpenMC score_surface_tally)."""
+    if tl.sum(active.to(tl.int32), axis=0) == 0:
+        return
+
+    zero_i = tl.zeros(E.shape, dtype=tl.int32)
+    n_len = tl.math.sqrt(tl.maximum(nx * nx + ny * ny + nz * nz, 1.0e-30))
+    mu = (ux * nx + uy * ny + uz * nz) / n_len
+    mu = tl.minimum(tl.maximum(mu, -1.0), 1.0)
+    current_sign = tl.where(mu >= 0.0, 1.0, -1.0)
+    abs_mu = tl.abs(mu)
+    abs_mu = tl.where(abs_mu < 0.001, 0.0005, abs_mu)
+
+    ti = 0
+    while ti < n_tallies:
+        t_est = tl.load(tally_est_ptr + ti)
+        if t_est == EST_SURFACE:
+            t_pfbin = tl.load(tally_pfilt_bin_ptr + ti)
+            if t_pfbin != -2:
+                tm = active
+                fbin = zero_i
+                if t_pfbin >= 0:
+                    fbin = fbin + t_pfbin * tl.load(tally_pfilt_stride_ptr + ti)
+
+                # SurfaceFilter
+                s_lidx = tl.load(tally_surf_idx_ptr + ti)
+                if s_lidx >= 0:
+                    s_safe = tl.where(surf_idx >= 0, surf_idx, 0)
+                    sbin = tl.load(surf_lut_ptr + s_lidx * n_surfs + s_safe, mask=tm & (surf_idx >= 0), other=-1)
+                    tm = tm & (sbin >= 0)
+                    fbin = fbin + tl.where(tm, sbin, 0) * tl.load(tally_surf_stride_ptr + ti)
+
+                # CellFilter
+                c_lidx = tl.load(tally_cell_idx_ptr + ti)
+                if c_lidx >= 0:
+                    c_safe = tl.where(cell_idx >= 0, cell_idx, 0)
+                    cbin = tl.load(cell_lut_ptr + c_lidx * n_cells + c_safe, mask=tm & (cell_idx >= 0), other=-1)
+                    tm = tm & (cbin >= 0)
+                    fbin = fbin + tl.where(tm, cbin, 0) * tl.load(tally_cell_stride_ptr + ti)
+
+                # MaterialFilter
+                m_lidx = tl.load(tally_mat_idx_ptr + ti)
+                if m_lidx >= 0:
+                    m_safe = tl.where(mat_idx >= 0, mat_idx, 0)
+                    mbin_f = tl.load(mat_lut_ptr + m_lidx * n_mats + m_safe, mask=tm & (mat_idx >= 0), other=-1)
+                    tm = tm & (mbin_f >= 0)
+                    fbin = fbin + tl.where(tm, mbin_f, 0) * tl.load(tally_mat_stride_ptr + ti)
+
+                # UniverseFilter
+                u_lidx = tl.load(tally_univ_idx_ptr + ti)
+                if u_lidx >= 0:
+                    u_safe = tl.where(univ_idx >= 0, univ_idx, 0)
+                    ubin = tl.load(univ_lut_ptr + u_lidx * n_univs + u_safe, mask=tm & (univ_idx >= 0), other=-1)
+                    tm = tm & (ubin >= 0)
+                    fbin = fbin + tl.where(tm, ubin, 0) * tl.load(tally_univ_stride_ptr + ti)
+
+                # CE EnergyFilter
+                ce_eidx = tl.load(tally_ce_e_idx_ptr + ti)
+                if ce_eidx >= 0:
+                    est = tl.load(ce_efilt_start_ptr + ce_eidx)
+                    ecnt = tl.load(ce_efilt_count_ptr + ce_eidx)
+                    e_lo = tl.load(ce_efilt_edges_ptr + est)
+                    e_hi = tl.load(ce_efilt_edges_ptr + est + ecnt - 1)
+                    in_e = tm & (E >= e_lo) & (E <= e_hi)
+                    ebin = _ce_lower_bound_index(
+                        ce_efilt_edges_ptr,
+                        zero_i + est,
+                        zero_i + ecnt,
+                        E,
+                        in_e,
+                    )
+                    ebin = tl.minimum(tl.maximum(ebin, 0), ecnt - 2)
+                    tm = in_e
+                    fbin = fbin + tl.where(tm, ebin, 0) * tl.load(tally_e_stride_ptr + ti)
+
+                if tl.sum(tm.to(tl.int32), axis=0) > 0:
+                    wgt_mult = wgt
+                    if HAS_EFUNC:
+                        ef_idx = tl.load(tally_efunc_idx_ptr + ti)
+                        if ef_idx >= 0:
+                            ef_v = _ce_eval_efunc(
+                                zero_i + ef_idx, E, tm,
+                                efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr,
+                                efunc_e_ptr, efunc_y_ptr,
+                            )
+                            wgt_mult = wgt_mult * ef_v
+                            tm = tm & (ef_v != 0.0)
+
+                    t_off = tl.load(tally_buf_off_ptr + ti)
+                    t_nvals = tl.load(tally_n_vals_ptr + ti)
+                    t_stripes = tl.load(tally_stripes_ptr + ti)
+                    t_nsc = tl.load(tally_n_scores_ptr + ti)
+                    t_scs = tl.load(tally_score_start_ptr + ti)
+
+                    stripe = stripe_seed & (t_stripes - 1)
+                    s_base = t_off + stripe * t_nvals + fbin * t_nsc
+                    si = 0
+                    while si < t_nsc:
+                        sc = tl.load(tally_score_codes_ptr + t_scs + si)
+                        val = tl.where(
+                            sc == SCORE_CURRENT,
+                            wgt_mult * current_sign,
+                            tl.where(sc == SCORE_FLUX, wgt_mult / abs_mu, 0.0),
+                        )
+                        tl.atomic_add(tally_batch_buf_ptr + s_base + si, val, mask=tm & (val != 0.0))
+                        si = si + 1
         ti = ti + 1
 
 
@@ -1959,6 +2168,110 @@ def _ce_sample_sab_scatter(
 
 
 @triton.jit
+def _ce_sample_sab_cont_scatter(
+    c_idx, E, rng, active,
+    sab_c_e_start_ptr, sab_c_e_count_ptr, sab_c_e_in_ptr,
+    sab_c_tab_start_ptr, sab_c_tab_count_ptr,
+    sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
+    sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
+):
+    """Sample (E_out, mu_lab) from continuous IncoherentInelasticAE S(a,b) table.
+
+    Matches OpenMC src/secondary_thermal.cpp:312-404 exactly.
+    """
+    c_safe = tl.where(active, c_idx, 0)
+    es = tl.load(sab_c_e_start_ptr + c_safe, mask=active, other=0)
+    ec = tl.load(sab_c_e_count_ptr + c_safe, mask=active, other=2)
+
+    e_lo = tl.load(sab_c_e_in_ptr + es, mask=active, other=0.0)
+    e_hi = tl.load(sab_c_e_in_ptr + es + tl.maximum(ec - 1, 0), mask=active, other=1.0)
+    in_r = active & (E > e_lo) & (E < e_hi) & (ec > 1)
+    i_e = _ce_bsearch_grid(sab_c_e_in_ptr, es, ec, E, in_r)
+    i_e = tl.where(E <= e_lo, 0, tl.where(E >= e_hi, tl.maximum(ec - 2, 0), i_e))
+    e0 = tl.load(sab_c_e_in_ptr + es + i_e, mask=active, other=0.0)
+    e1 = tl.load(sab_c_e_in_ptr + es + tl.minimum(i_e + 1, ec - 1), mask=active, other=1.0)
+    f0 = tl.where(
+        E <= e_lo, 0.0,
+        tl.where(E >= e_hi, 1.0, (E - e0) / tl.where(e1 > e0, e1 - e0, 1.0)),
+    )
+
+    # Pick closer incoming energy grid point (secondary_thermal.cpp:321)
+    l = tl.where(f0 > 0.5, tl.minimum(i_e + 1, ec - 1), i_e)
+    E_l = tl.load(sab_c_e_in_ptr + es + l, mask=active, other=E)
+
+    ts = tl.load(sab_c_tab_start_ptr + es + l, mask=active, other=0)
+    tc = tl.load(sab_c_tab_count_ptr + es + l, mask=active, other=2)
+    t_mu = tl.load(sab_c_tab_mu_start_ptr + es + l, mask=active, other=0)
+    n_mu = tl.load(sab_c_tab_nmu_ptr + es + l, mask=active, other=1)
+
+    # Binary search first j in [0, tc - 2] with r1 < cdf[ts + j + 1]
+    rng, r1 = _pcg64_next(rng, True)
+    lo = tl.zeros(E.shape, dtype=tl.int32)
+    hi = tl.maximum(tc - 2, 0)
+    go = active & (lo < hi)
+    step = 0
+    while (step < 14) & (tl.sum(go.to(tl.int32), axis=0) > 0):
+        mid = (lo + hi) >> 1
+        cm1 = tl.load(sab_c_c_ptr + ts + mid + 1, mask=go, other=1.0)
+        lo = tl.where(go & (r1 >= cm1), mid + 1, lo)
+        hi = tl.where(go & (r1 < cm1), mid, hi)
+        go = active & (lo < hi)
+        step = step + 1
+    j = tl.minimum(lo, tl.maximum(tc - 2, 0))
+
+    E_j = tl.load(sab_c_eout_ptr + ts + j, mask=active, other=0.0)
+    E_j1 = tl.load(sab_c_eout_ptr + ts + j + 1, mask=active, other=1.0)
+    p_j = tl.load(sab_c_p_ptr + ts + j, mask=active, other=0.0)
+    p_j1 = tl.load(sab_c_p_ptr + ts + j + 1, mask=active, other=0.0)
+    c_j = tl.load(sab_c_c_ptr + ts + j, mask=active, other=0.0)
+    c_j1 = tl.load(sab_c_c_ptr + ts + j + 1, mask=active, other=1.0)
+
+    dE = E_j1 - E_j
+    frac = tl.where(dE > 0.0, (p_j1 - p_j) / tl.where(dE > 0.0, dE, 1.0), 0.0)
+    E_flat = tl.where(p_j > 0.0, E_j + (r1 - c_j) / tl.where(p_j > 0.0, p_j, 1.0), E_j)
+    disc = tl.maximum(0.0, p_j * p_j + 2.0 * frac * (r1 - c_j))
+    E_quad = E_j + (tl.math.sqrt(disc) - p_j) / tl.where(frac != 0.0, frac, 1.0)
+    E_out = tl.where(frac == 0.0, E_flat, E_quad)
+
+    # Outgoing energy adjustment (secondary_thermal.cpp:358-364)
+    E_l_safe = tl.where(E_l > 0.0, E_l, 1.0)
+    E_out = tl.where(
+        E_out < 0.5 * E_l,
+        E_out * (2.0 * E / E_l_safe - 1.0),
+        E_out + (E - E_l),
+    )
+    E_out = tl.maximum(E_out, 1.0e-11)
+
+    dc = c_j1 - c_j
+    f = tl.where(dc > 0.0, (r1 - c_j) / tl.where(dc > 0.0, dc, 1.0), 0.0)
+    f = tl.minimum(tl.maximum(f, 0.0), 1.0)
+
+    # Sample cosine bin k, linearly interpolate between j and j+1, and smear (lines 375-404)
+    rng, xi_k = _pcg64_next(rng, True)
+    k = tl.minimum(tl.math.floor(xi_k * n_mu.to(tl.float64)).to(tl.int32), n_mu - 1)
+    base_j = t_mu + j * n_mu
+    base_j1 = t_mu + (j + 1) * n_mu
+    m0 = tl.load(sab_c_mu_ptr + base_j + k, mask=active, other=0.0)
+    m1 = tl.load(sab_c_mu_ptr + base_j1 + k, mask=active, other=0.0)
+    mu = m0 + f * (m1 - m0)
+
+    km1 = tl.maximum(k - 1, 0)
+    ml0 = tl.load(sab_c_mu_ptr + base_j + km1, mask=active & (k > 0), other=-1.0)
+    ml1 = tl.load(sab_c_mu_ptr + base_j1 + km1, mask=active & (k > 0), other=-1.0)
+    mu_left = tl.where(k == 0, -1.0 - (mu + 1.0), ml0 + f * (ml1 - ml0))
+
+    kp1 = tl.minimum(k + 1, n_mu - 1)
+    mr0 = tl.load(sab_c_mu_ptr + base_j + kp1, mask=active & (k < n_mu - 1), other=1.0)
+    mr1 = tl.load(sab_c_mu_ptr + base_j1 + kp1, mask=active & (k < n_mu - 1), other=1.0)
+    mu_right = tl.where(k == n_mu - 1, 1.0 + (1.0 - mu), mr0 + f * (mr1 - mr0))
+
+    rng, xi_sm = _pcg64_next(rng, True)
+    mu = mu + tl.minimum(mu - mu_left, mu_right - mu) * (xi_sm - 0.5)
+    mu = tl.minimum(tl.maximum(mu, -1.0), 1.0)
+    return E_out, mu, rng
+
+
+@triton.jit
 def _ce_elastic_scatter(
     nidx, E, ux, uy, uz, kT, rng, active,
     nuc_awr_ptr, nuc_elastic_ang_ptr,
@@ -2378,9 +2691,9 @@ def ce_init_source_kernel(
 
 @triton.jit(
     do_not_specialize=(
-        "n_active", "root_universe_idx", "n_cells", "n_mats", "n_univs",
+        "n_active", "root_universe_idx", "n_cells", "n_mats", "n_univs", "n_surfs",
         "max_particle_events", "n_tallies",
-        "ww_active", "ww_n_mesh", "ww_n_ebins",
+        "score_tallies_i", "ww_active", "ww_n_mesh", "ww_n_ebins",
         "ww_reg_nx", "ww_reg_ny", "ww_reg_nz",
         "ww_cyl_nr", "ww_cyl_nphi", "ww_cyl_nz",
         "ww_max_split", "sec_cap",
@@ -2394,9 +2707,9 @@ def ce_advance_kernel(
     p_E_ptr, p_wgt_ptr, p_rng_ptr, p_urr_seed_ptr,
     p_last_surf_ptr, p_events_ptr,
     p_state_ptr, p_cell_ptr, p_mat_ptr, p_univ_ptr,
-    p_sig_t_ptr, p_sig_abs_ptr, p_sig_fiss_ptr, p_sig_nuf_ptr,
+    p_sig_t_ptr, p_sig_abs_ptr, p_sig_fiss_ptr, p_sig_nuf_ptr, p_sig_hl_ptr, p_sig_kf_ptr,
     # Geometry
-    root_universe_idx, n_cells, n_mats, n_univs,
+    root_universe_idx, n_cells, n_mats, n_univs, n_surfs,
     surf_type_ptr, surf_bc_ptr, surf_albedo_ptr,
     surf_c0_ptr, surf_c1_ptr, surf_c2_ptr, surf_c3_ptr,
     cell_fill_type_ptr, cell_fill_idx_ptr,
@@ -2410,15 +2723,18 @@ def ce_advance_kernel(
     lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
     surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
     # CE Material/Nuclide XS (for macro sig_t + tracklength scoring)
+    keff_hl, score_tallies_i,
     mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
     mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
     mat_urr_emin_ptr, mat_urr_emax_ptr,
     mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
+    mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
     mat_nuc_start_ptr, mat_nuc_count_ptr,
     mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
     nuc_e_start_ptr, nuc_e_count_ptr,
     nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
     e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+    nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
     sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
@@ -2439,9 +2755,10 @@ def ce_advance_kernel(
     tally_cell_idx_ptr, tally_cell_stride_ptr,
     tally_mat_idx_ptr, tally_mat_stride_ptr,
     tally_univ_idx_ptr, tally_univ_stride_ptr,
+    tally_surf_idx_ptr, tally_surf_stride_ptr,
     ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
     efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
-    cell_lut_ptr, mat_lut_ptr, univ_lut_ptr,
+    cell_lut_ptr, mat_lut_ptr, univ_lut_ptr, surf_lut_ptr,
     mesh_nx_ptr, mesh_ny_ptr, mesh_nz_ptr,
     mesh_llx_ptr, mesh_lly_ptr, mesh_llz_ptr,
     mesh_urx_ptr, mesh_ury_ptr, mesh_urz_ptr,
@@ -2476,13 +2793,16 @@ def ce_advance_kernel(
     COINC_TOL: tl.constexpr,
     REL_TOL: tl.constexpr,
     IS_EIGENVALUE: tl.constexpr,
-    SCORE_TALLIES: tl.constexpr,
+    HAS_TALLIES: tl.constexpr,
+    HAS_SURFACE_TALLIES: tl.constexpr,
     HAS_REG_MESH: tl.constexpr,
     HAS_CYL_MESH: tl.constexpr,
     HAS_EFUNC: tl.constexpr,
     HAS_MAT_MACRO: tl.constexpr,
     HAS_SAB: tl.constexpr,
     HAS_URR: tl.constexpr,
+    HAS_HEATING_LOCAL: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
     HAS_WW: tl.constexpr,
     WW_MESH_TYPE: tl.constexpr,
     WW_REG_ZUNB: tl.constexpr,
@@ -2529,6 +2849,8 @@ def ce_advance_kernel(
     out_sa = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
     out_sf = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
     out_snf = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
+    out_shl = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
+    out_skf = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
 
     local_ktra = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
     local_leak = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
@@ -2544,6 +2866,8 @@ def ce_advance_kernel(
     sig_abs = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
     sig_fiss = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
     sig_nuf = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
+    sig_hl = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
+    sig_kf = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
 
     active = state == STATE_ACTIVE
     step = 0
@@ -2579,29 +2903,35 @@ def ce_advance_kernel(
         need_xs = active & (mat_idx != cached_mat)
         if tl.sum(need_xs.to(tl.int32), axis=0) > 0:
             is_mat = need_xs & (mat_idx >= 0)
-            st_n, sa_n, sf_n, snf_n = _ce_eval_mat_xs_fast(
-                mat_idx, E, urr_seed, is_mat,
+            st_n, sa_n, sf_n, snf_n, shl_n, skf_n = _ce_eval_mat_xs_fast(
+                mat_idx, E, urr_seed, is_mat, keff_hl,
                 mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
                 mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
                 mat_urr_emin_ptr, mat_urr_emax_ptr,
                 mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
+                mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
                 mat_nuc_start_ptr, mat_nuc_count_ptr,
                 mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
                 nuc_e_start_ptr, nuc_e_count_ptr,
                 nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
                 e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+                nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
                 sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
                 nuc_urr_idx_ptr,
                 urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
                 urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
                 urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
                 urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-                HAS_MAT_MACRO, HAS_SAB, HAS_URR,
+                HAS_MAT_MACRO, HAS_SAB, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
             )
             sig_t = tl.where(need_xs, tl.where(is_mat, st_n, 0.0), sig_t)
             sig_abs = tl.where(need_xs, tl.where(is_mat, sa_n, 0.0), sig_abs)
             sig_fiss = tl.where(need_xs, tl.where(is_mat, sf_n, 0.0), sig_fiss)
             sig_nuf = tl.where(need_xs, tl.where(is_mat, snf_n, 0.0), sig_nuf)
+            if HAS_HEATING_LOCAL:
+                sig_hl = tl.where(need_xs, tl.where(is_mat, shl_n, 0.0), sig_hl)
+            if HAS_KAPPA_FISSION:
+                sig_kf = tl.where(need_xs, tl.where(is_mat, skf_n, 0.0), sig_kf)
             cached_mat = tl.where(need_xs, mat_idx, cached_mat)
 
         # Sample distance to collision
@@ -2616,36 +2946,38 @@ def ce_advance_kernel(
             local_ktra = tl.where(has_xs, local_ktra + wgt * d_step * sig_nuf, local_ktra)
 
         # Score user & internal tracklength tallies
-        if SCORE_TALLIES:
-            _ce_score_tallies(
-                active, EST_TRACKLENGTH,
-                rx, ry, rz, ux, uy, uz, inv_ux, inv_uy, inv_uz,
-                d_step, E, wgt, cell_idx, mat_idx, univ_idx,
-                sig_t, sig_abs, sig_fiss, sig_nuf,
-                pid, n_tallies, n_cells, n_mats, n_univs,
-                tally_est_ptr, tally_buf_off_ptr, tally_n_vals_ptr, tally_stripes_ptr,
-                tally_n_scores_ptr, tally_score_start_ptr, tally_score_codes_ptr,
-                tally_mesh_idx_ptr, tally_mesh_stride_ptr, tally_mesh_type_ptr,
-                tally_ce_e_idx_ptr, tally_e_stride_ptr, tally_efunc_idx_ptr,
-                tally_pfilt_bin_ptr, tally_pfilt_stride_ptr,
-                tally_cell_idx_ptr, tally_cell_stride_ptr,
-                tally_mat_idx_ptr, tally_mat_stride_ptr,
-                tally_univ_idx_ptr, tally_univ_stride_ptr,
-                ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
-                efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
-                cell_lut_ptr, mat_lut_ptr, univ_lut_ptr,
-                mesh_nx_ptr, mesh_ny_ptr, mesh_nz_ptr,
-                mesh_llx_ptr, mesh_lly_ptr, mesh_llz_ptr,
-                mesh_urx_ptr, mesh_ury_ptr, mesh_urz_ptr,
-                mesh_wx_ptr, mesh_wy_ptr, mesh_wz_ptr,
-                mesh_iwx_ptr, mesh_iwy_ptr, mesh_iwz_ptr, mesh_zunb_ptr,
-                cyl_nr_ptr, cyl_nphi_ptr, cyl_nz_ptr,
-                cyl_ox_ptr, cyl_oy_ptr, cyl_oz_ptr,
-                cyl_r_start_ptr, cyl_phi_start_ptr, cyl_z_start_ptr,
-                cyl_r_grid_ptr, cyl_phi_grid_ptr, cyl_z_grid_ptr,
-                tally_batch_buf_ptr,
-                INF_DIST, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
-            )
+        if HAS_TALLIES:
+            if score_tallies_i != 0:
+                _ce_score_tallies(
+                    active, EST_TRACKLENGTH,
+                    rx, ry, rz, ux, uy, uz, inv_ux, inv_uy, inv_uz,
+                    d_step, E, wgt, cell_idx, mat_idx, univ_idx,
+                    sig_t, sig_abs, sig_fiss, sig_nuf, sig_hl, sig_kf,
+                    pid, n_tallies, n_cells, n_mats, n_univs,
+                    tally_est_ptr, tally_buf_off_ptr, tally_n_vals_ptr, tally_stripes_ptr,
+                    tally_n_scores_ptr, tally_score_start_ptr, tally_score_codes_ptr,
+                    tally_mesh_idx_ptr, tally_mesh_stride_ptr, tally_mesh_type_ptr,
+                    tally_ce_e_idx_ptr, tally_e_stride_ptr, tally_efunc_idx_ptr,
+                    tally_pfilt_bin_ptr, tally_pfilt_stride_ptr,
+                    tally_cell_idx_ptr, tally_cell_stride_ptr,
+                    tally_mat_idx_ptr, tally_mat_stride_ptr,
+                    tally_univ_idx_ptr, tally_univ_stride_ptr,
+                    ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
+                    efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
+                    cell_lut_ptr, mat_lut_ptr, univ_lut_ptr,
+                    mesh_nx_ptr, mesh_ny_ptr, mesh_nz_ptr,
+                    mesh_llx_ptr, mesh_lly_ptr, mesh_llz_ptr,
+                    mesh_urx_ptr, mesh_ury_ptr, mesh_urz_ptr,
+                    mesh_wx_ptr, mesh_wy_ptr, mesh_wz_ptr,
+                    mesh_iwx_ptr, mesh_iwy_ptr, mesh_iwz_ptr, mesh_zunb_ptr,
+                    cyl_nr_ptr, cyl_nphi_ptr, cyl_nz_ptr,
+                    cyl_ox_ptr, cyl_oy_ptr, cyl_oz_ptr,
+                    cyl_r_start_ptr, cyl_phi_start_ptr, cyl_z_start_ptr,
+                    cyl_r_grid_ptr, cyl_phi_grid_ptr, cyl_z_grid_ptr,
+                    tally_batch_buf_ptr,
+                    INF_DIST, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
+                    HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
+                )
 
         # Advance position
         rx = tl.where(active, rx + d_step * ux, rx)
@@ -2661,6 +2993,10 @@ def ce_advance_kernel(
         out_sa = tl.where(is_col, sig_abs, out_sa)
         out_sf = tl.where(is_col, sig_fiss, out_sf)
         out_snf = tl.where(is_col, sig_nuf, out_snf)
+        if HAS_HEATING_LOCAL:
+            out_shl = tl.where(is_col, sig_hl, out_shl)
+        if HAS_KAPPA_FISSION:
+            out_skf = tl.where(is_col, sig_kf, out_skf)
         last_surf = tl.where(is_col, -1, last_surf)
         state = tl.where(is_col, STATE_COLLIDE, state)
 
@@ -2670,6 +3006,29 @@ def ce_advance_kernel(
         is_refl = is_cross & (~hit_is_lat) & (hit_bc == BC_REFLECTIVE)
         is_white = (is_cross & (~hit_is_lat) & (hit_bc == BC_WHITE)) if HAS_WHITE_BC else tl.zeros([BLOCK_SIZE], dtype=tl.int1)
         is_trans = is_cross & (~is_vac) & (~is_refl) & (~is_white)
+
+        wgt_pre_bc = wgt
+        if HAS_SURFACE_TALLIES:
+            if score_tallies_i != 0:
+                is_surf_cross = is_cross & (~hit_is_lat) & (hit_surf >= 0)
+                _ce_score_surface_tallies(
+                    is_surf_cross, hit_surf, ux, uy, uz, hit_nx, hit_ny, hit_nz, E, wgt_pre_bc,
+                    cell_idx, mat_idx, univ_idx,
+                    pid, n_tallies, n_cells, n_mats, n_univs, n_surfs,
+                    tally_est_ptr, tally_buf_off_ptr, tally_n_vals_ptr, tally_stripes_ptr,
+                    tally_n_scores_ptr, tally_score_start_ptr, tally_score_codes_ptr,
+                    tally_ce_e_idx_ptr, tally_e_stride_ptr, tally_efunc_idx_ptr,
+                    tally_pfilt_bin_ptr, tally_pfilt_stride_ptr,
+                    tally_cell_idx_ptr, tally_cell_stride_ptr,
+                    tally_mat_idx_ptr, tally_mat_stride_ptr,
+                    tally_univ_idx_ptr, tally_univ_stride_ptr,
+                    tally_surf_idx_ptr, tally_surf_stride_ptr,
+                    ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
+                    efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
+                    cell_lut_ptr, mat_lut_ptr, univ_lut_ptr, surf_lut_ptr,
+                    tally_batch_buf_ptr,
+                    HAS_EFUNC,
+                )
 
         # Vacuum leakage
         local_leak = tl.where(is_vac, local_leak + wgt, local_leak)
@@ -2709,6 +3068,29 @@ def ce_advance_kernel(
                 inv_ux = tl.where(is_white, _safe_inv(ux, INF_DIST), inv_ux)
                 inv_uy = tl.where(is_white, _safe_inv(uy, INF_DIST), inv_uy)
                 inv_uz = tl.where(is_white, _safe_inv(uz, INF_DIST), inv_uz)
+
+        # Score outgoing leg of reflective/white surface crossing (matches particle.cpp:854-869 + 460-464)
+        if HAS_SURFACE_TALLIES:
+            if score_tallies_i != 0:
+                is_rw_cross = (is_refl | is_white) & (hit_surf >= 0)
+                _ce_score_surface_tallies(
+                    is_rw_cross, hit_surf, ux, uy, uz, hit_nx, hit_ny, hit_nz, E, wgt_pre_bc,
+                    cell_idx, mat_idx, univ_idx,
+                    pid, n_tallies, n_cells, n_mats, n_univs, n_surfs,
+                    tally_est_ptr, tally_buf_off_ptr, tally_n_vals_ptr, tally_stripes_ptr,
+                    tally_n_scores_ptr, tally_score_start_ptr, tally_score_codes_ptr,
+                    tally_ce_e_idx_ptr, tally_e_stride_ptr, tally_efunc_idx_ptr,
+                    tally_pfilt_bin_ptr, tally_pfilt_stride_ptr,
+                    tally_cell_idx_ptr, tally_cell_stride_ptr,
+                    tally_mat_idx_ptr, tally_mat_stride_ptr,
+                    tally_univ_idx_ptr, tally_univ_stride_ptr,
+                    tally_surf_idx_ptr, tally_surf_stride_ptr,
+                    ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
+                    efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
+                    cell_lut_ptr, mat_lut_ptr, univ_lut_ptr, surf_lut_ptr,
+                    tally_batch_buf_ptr,
+                    HAS_EFUNC,
+                )
 
         last_surf = tl.where(is_cross, tl.where(hit_is_lat, -1, hit_surf), last_surf)
 
@@ -2761,6 +3143,10 @@ def ce_advance_kernel(
     tl.store(p_sig_abs_ptr + pid, out_sa, mask=in_b)
     tl.store(p_sig_fiss_ptr + pid, out_sf, mask=in_b)
     tl.store(p_sig_nuf_ptr + pid, out_snf, mask=in_b)
+    if HAS_HEATING_LOCAL:
+        tl.store(p_sig_hl_ptr + pid, out_shl, mask=in_b)
+    if HAS_KAPPA_FISSION:
+        tl.store(p_sig_kf_ptr + pid, out_skf, mask=in_b)
 
     # Block-level reduction for global tallies & lost count
     if IS_EIGENVALUE:
@@ -2785,7 +3171,7 @@ def _ce_collision_step(
     active, stripe_seed,
     rx, ry, rz, ux, uy, uz, E, wgt, rng, urr_seed,
     cell_idx, mat_idx, univ_idx,
-    sig_t, sig_abs, sig_fiss, sig_nuf,
+    sig_t, sig_abs, sig_fiss, sig_nuf, sig_hl, sig_kf,
     # CE Nuclear Data
     mat_nuc_start_ptr, mat_nuc_count_ptr, mat_kT_ptr,
     mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
@@ -2817,15 +3203,19 @@ def _ce_collision_step(
     corr_mu_x_ptr, corr_mu_p_ptr, corr_mu_c_ptr,
     nbody_n_ptr, nbody_mr_ptr, nbody_A_ptr, nbody_Q_ptr,
     sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_n_eout_ptr, sab_n_mu_ptr,
-    sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr,
+    sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr, sab_cont_idx_ptr,
     sab_e_in_ptr, sab_xs_ptr, sab_e_out_ptr, sab_mu_out_ptr,
+    sab_c_e_start_ptr, sab_c_e_count_ptr, sab_c_e_in_ptr,
+    sab_c_tab_start_ptr, sab_c_tab_count_ptr,
+    sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
+    sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
     urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
     urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
     urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
     # Eigenvalue / Fission bank
-    k_eff,
+    k_eff, score_tallies_i,
     fb_rx_ptr, fb_ry_ptr, fb_rz_ptr,
     fb_ux_ptr, fb_uy_ptr, fb_uz_ptr,
     fb_E_ptr, fb_wgt_ptr, fb_count_ptr, fb_cap,
@@ -2874,11 +3264,14 @@ def _ce_collision_step(
     IS_EIGENVALUE: tl.constexpr,
     CREATE_FISSION_FIXED: tl.constexpr,
     SURVIVAL_BIASING: tl.constexpr,
-    SCORE_COLLISION_TALLIES: tl.constexpr,
+    HAS_COLLISION_TALLIES: tl.constexpr,
     HAS_REG_MESH: tl.constexpr,
     HAS_CYL_MESH: tl.constexpr,
     HAS_EFUNC: tl.constexpr,
+    HAS_HEATING_LOCAL: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
     HAS_SAB: tl.constexpr,
+    HAS_SAB_CONT: tl.constexpr,
     HAS_URR: tl.constexpr,
     HAS_FISSION: tl.constexpr,
     HAS_KM: tl.constexpr,
@@ -2895,39 +3288,41 @@ def _ce_collision_step(
     if IS_EIGENVALUE:
         local_kcol = tl.where(active & (sig_t > 0.0), wgt * sig_nuf / tl.where(sig_t > 0.0, sig_t, 1.0), 0.0)
 
-    if SCORE_COLLISION_TALLIES:
-        inv_ux = _safe_inv(ux, INF_DIST)
-        inv_uy = _safe_inv(uy, INF_DIST)
-        inv_uz = _safe_inv(uz, INF_DIST)
-        _ce_score_tallies(
-            active, EST_COLLISION,
-            rx, ry, rz, ux, uy, uz, inv_ux, inv_uy, inv_uz,
-            tl.zeros_like(E), E, wgt, cell_idx, mat_idx, univ_idx,
-            sig_t, sig_abs, sig_fiss, sig_nuf,
-            stripe_seed, n_tallies, n_cells, n_mats, n_univs,
-            tally_est_ptr, tally_buf_off_ptr, tally_n_vals_ptr, tally_stripes_ptr,
-            tally_n_scores_ptr, tally_score_start_ptr, tally_score_codes_ptr,
-            tally_mesh_idx_ptr, tally_mesh_stride_ptr, tally_mesh_type_ptr,
-            tally_ce_e_idx_ptr, tally_e_stride_ptr, tally_efunc_idx_ptr,
-            tally_pfilt_bin_ptr, tally_pfilt_stride_ptr,
-            tally_cell_idx_ptr, tally_cell_stride_ptr,
-            tally_mat_idx_ptr, tally_mat_stride_ptr,
-            tally_univ_idx_ptr, tally_univ_stride_ptr,
-            ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
-            efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
-            cell_lut_ptr, mat_lut_ptr, univ_lut_ptr,
-            mesh_nx_ptr, mesh_ny_ptr, mesh_nz_ptr,
-            mesh_llx_ptr, mesh_lly_ptr, mesh_llz_ptr,
-            mesh_urx_ptr, mesh_ury_ptr, mesh_urz_ptr,
-            mesh_wx_ptr, mesh_wy_ptr, mesh_wz_ptr,
-            mesh_iwx_ptr, mesh_iwy_ptr, mesh_iwz_ptr, mesh_zunb_ptr,
-            cyl_nr_ptr, cyl_nphi_ptr, cyl_nz_ptr,
-            cyl_ox_ptr, cyl_oy_ptr, cyl_oz_ptr,
-            cyl_r_start_ptr, cyl_phi_start_ptr, cyl_z_start_ptr,
-            cyl_r_grid_ptr, cyl_phi_grid_ptr, cyl_z_grid_ptr,
-            tally_batch_buf_ptr,
-            INF_DIST, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
-        )
+    if HAS_COLLISION_TALLIES:
+        if score_tallies_i != 0:
+            inv_ux = _safe_inv(ux, INF_DIST)
+            inv_uy = _safe_inv(uy, INF_DIST)
+            inv_uz = _safe_inv(uz, INF_DIST)
+            _ce_score_tallies(
+                active, EST_COLLISION,
+                rx, ry, rz, ux, uy, uz, inv_ux, inv_uy, inv_uz,
+                tl.zeros_like(E), E, wgt, cell_idx, mat_idx, univ_idx,
+                sig_t, sig_abs, sig_fiss, sig_nuf, sig_hl, sig_kf,
+                stripe_seed, n_tallies, n_cells, n_mats, n_univs,
+                tally_est_ptr, tally_buf_off_ptr, tally_n_vals_ptr, tally_stripes_ptr,
+                tally_n_scores_ptr, tally_score_start_ptr, tally_score_codes_ptr,
+                tally_mesh_idx_ptr, tally_mesh_stride_ptr, tally_mesh_type_ptr,
+                tally_ce_e_idx_ptr, tally_e_stride_ptr, tally_efunc_idx_ptr,
+                tally_pfilt_bin_ptr, tally_pfilt_stride_ptr,
+                tally_cell_idx_ptr, tally_cell_stride_ptr,
+                tally_mat_idx_ptr, tally_mat_stride_ptr,
+                tally_univ_idx_ptr, tally_univ_stride_ptr,
+                ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
+                efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
+                cell_lut_ptr, mat_lut_ptr, univ_lut_ptr,
+                mesh_nx_ptr, mesh_ny_ptr, mesh_nz_ptr,
+                mesh_llx_ptr, mesh_lly_ptr, mesh_llz_ptr,
+                mesh_urx_ptr, mesh_ury_ptr, mesh_urz_ptr,
+                mesh_wx_ptr, mesh_wy_ptr, mesh_wz_ptr,
+                mesh_iwx_ptr, mesh_iwy_ptr, mesh_iwz_ptr, mesh_zunb_ptr,
+                cyl_nr_ptr, cyl_nphi_ptr, cyl_nz_ptr,
+                cyl_ox_ptr, cyl_oy_ptr, cyl_oz_ptr,
+                cyl_r_start_ptr, cyl_phi_start_ptr, cyl_z_start_ptr,
+                cyl_r_grid_ptr, cyl_phi_grid_ptr, cyl_z_grid_ptr,
+                tally_batch_buf_ptr,
+                INF_DIST, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
+                HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
+            )
 
     # Sample nuclide j in material
     m_safe = tl.where(active & (mat_idx >= 0), mat_idx, 0)
@@ -2957,17 +3352,18 @@ def _ce_collision_step(
         slot = n_start + j
         nidx = tl.load(mat_nuc_idx_ptr + slot, mask=lm, other=0)
         dens = tl.load(mat_nuc_dens_ptr + slot, mask=lm, other=0.0)
-        xt, xel, xab, xfi, xnf, iloc, fi = _ce_eval_nuc_xs(
+        xt, xel, xab, xfi, xnf, _, _, iloc, fi = _ce_eval_nuc_xs(
             nidx, E, urr_seed, lm,
             nuc_e_start_ptr, nuc_e_count_ptr,
             nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
             e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+            xs_tot_ptr, xs_tot_ptr, xs_tot_ptr, 1.0,
             nuc_urr_idx_ptr,
             urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
             urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
             urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
             urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-            HAS_URR,
+            HAS_URR, False, False,
         )
         sidx = tl.full([BLOCK_SIZE], -1, tl.int32)
         sfrac = tl.zeros_like(E)
@@ -3199,15 +3595,42 @@ def _ce_collision_step(
                 is_sab = has_s & (xi_sb * sel_xel < sel_sfrac * sel_xsab)
         is_el = is_el_tot & (~is_sab)
 
-        # 4a) S(alpha, beta) thermal scattering
+        # 4a) S(alpha, beta) thermal scattering (discrete + continuous incoherent_inelastic)
         if HAS_SAB:
             if tl.sum(is_sab.to(tl.int32), axis=0) > 0:
-                E_s, mu_s, rng = _ce_sample_sab_scatter(
-                    sel_sab, E, rng, is_sab,
-                    sab_e_start_ptr, sab_e_count_ptr, sab_n_eout_ptr, sab_n_mu_ptr,
-                    sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr,
-                    sab_e_in_ptr, sab_e_out_ptr, sab_mu_out_ptr,
-                )
+                E_s = E
+                mu_s = tl.zeros_like(E)
+                if HAS_SAB_CONT:
+                    s_safe_c = tl.where(is_sab, sel_sab, 0)
+                    c_idx = tl.load(sab_cont_idx_ptr + s_safe_c, mask=is_sab, other=-1)
+                    is_sab_c = is_sab & (c_idx >= 0)
+                    is_sab_d = is_sab & (c_idx < 0)
+                    if tl.sum(is_sab_c.to(tl.int32), axis=0) > 0:
+                        E_sc, mu_sc, rng = _ce_sample_sab_cont_scatter(
+                            c_idx, E, rng, is_sab_c,
+                            sab_c_e_start_ptr, sab_c_e_count_ptr, sab_c_e_in_ptr,
+                            sab_c_tab_start_ptr, sab_c_tab_count_ptr,
+                            sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
+                            sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
+                        )
+                        E_s = tl.where(is_sab_c, E_sc, E_s)
+                        mu_s = tl.where(is_sab_c, mu_sc, mu_s)
+                    if tl.sum(is_sab_d.to(tl.int32), axis=0) > 0:
+                        E_sd, mu_sd, rng = _ce_sample_sab_scatter(
+                            sel_sab, E, rng, is_sab_d,
+                            sab_e_start_ptr, sab_e_count_ptr, sab_n_eout_ptr, sab_n_mu_ptr,
+                            sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr,
+                            sab_e_in_ptr, sab_e_out_ptr, sab_mu_out_ptr,
+                        )
+                        E_s = tl.where(is_sab_d, E_sd, E_s)
+                        mu_s = tl.where(is_sab_d, mu_sd, mu_s)
+                else:
+                    E_s, mu_s, rng = _ce_sample_sab_scatter(
+                        sel_sab, E, rng, is_sab,
+                        sab_e_start_ptr, sab_e_count_ptr, sab_n_eout_ptr, sab_n_mu_ptr,
+                        sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr,
+                        sab_e_in_ptr, sab_e_out_ptr, sab_mu_out_ptr,
+                    )
                 rng, xi_ps = _pcg64_next(rng, True)
                 usx, usy, usz = _ce_rotate_angle(ux, uy, uz, mu_s, xi_ps)
                 E_new = tl.where(is_sab, E_s, E_new)
@@ -3405,7 +3828,7 @@ def _ce_collision_step(
     do_not_specialize=(
         "n_col", "fb_cap",
         "n_cells", "n_mats", "n_univs", "n_tallies",
-        "ww_active", "ww_n_mesh", "ww_n_ebins",
+        "score_tallies_i", "ww_active", "ww_n_mesh", "ww_n_ebins",
         "ww_reg_nx", "ww_reg_ny", "ww_reg_nz",
         "ww_cyl_nr", "ww_cyl_nphi", "ww_cyl_nz",
         "ww_max_split", "sec_cap",
@@ -3419,7 +3842,7 @@ def ce_collision_kernel(
     p_ux_ptr, p_uy_ptr, p_uz_ptr,
     p_E_ptr, p_wgt_ptr, p_rng_ptr, p_urr_seed_ptr,
     p_last_surf_ptr, p_state_ptr, p_cell_ptr, p_mat_ptr, p_univ_ptr,
-    p_sig_t_ptr, p_sig_abs_ptr, p_sig_fiss_ptr, p_sig_nuf_ptr,
+    p_sig_t_ptr, p_sig_abs_ptr, p_sig_fiss_ptr, p_sig_nuf_ptr, p_sig_hl_ptr, p_sig_kf_ptr,
     # CE Nuclear Data
     mat_nuc_start_ptr, mat_nuc_count_ptr, mat_kT_ptr,
     mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
@@ -3451,15 +3874,19 @@ def ce_collision_kernel(
     corr_mu_x_ptr, corr_mu_p_ptr, corr_mu_c_ptr,
     nbody_n_ptr, nbody_mr_ptr, nbody_A_ptr, nbody_Q_ptr,
     sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_n_eout_ptr, sab_n_mu_ptr,
-    sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr,
+    sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr, sab_cont_idx_ptr,
     sab_e_in_ptr, sab_xs_ptr, sab_e_out_ptr, sab_mu_out_ptr,
+    sab_c_e_start_ptr, sab_c_e_count_ptr, sab_c_e_in_ptr,
+    sab_c_tab_start_ptr, sab_c_tab_count_ptr,
+    sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
+    sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
     urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
     urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
     urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
     # Eigenvalue / Fission bank / Global tallies
-    k_eff,
+    k_eff, score_tallies_i,
     gt_batch_ptr,
     fb_rx_ptr, fb_ry_ptr, fb_rz_ptr,
     fb_ux_ptr, fb_uy_ptr, fb_uz_ptr,
@@ -3510,11 +3937,14 @@ def ce_collision_kernel(
     IS_EIGENVALUE: tl.constexpr,
     CREATE_FISSION_FIXED: tl.constexpr,
     SURVIVAL_BIASING: tl.constexpr,
-    SCORE_COLLISION_TALLIES: tl.constexpr,
+    HAS_COLLISION_TALLIES: tl.constexpr,
     HAS_REG_MESH: tl.constexpr,
     HAS_CYL_MESH: tl.constexpr,
     HAS_EFUNC: tl.constexpr,
+    HAS_HEATING_LOCAL: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
     HAS_SAB: tl.constexpr,
+    HAS_SAB_CONT: tl.constexpr,
     HAS_URR: tl.constexpr,
     HAS_FISSION: tl.constexpr,
     HAS_KM: tl.constexpr,
@@ -3552,12 +3982,14 @@ def ce_collision_kernel(
     sig_abs = tl.load(p_sig_abs_ptr + pid, mask=active, other=0.0)
     sig_fiss = tl.load(p_sig_fiss_ptr + pid, mask=active, other=0.0)
     sig_nuf = tl.load(p_sig_nuf_ptr + pid, mask=active, other=0.0)
+    sig_hl = tl.load(p_sig_hl_ptr + pid, mask=active, other=0.0) if HAS_HEATING_LOCAL else tl.zeros([BLOCK_SIZE], dtype=tl.float64)
+    sig_kf = tl.load(p_sig_kf_ptr + pid, mask=active, other=0.0) if HAS_KAPPA_FISSION else tl.zeros([BLOCK_SIZE], dtype=tl.float64)
 
     ux_new, uy_new, uz_new, E_new, wgt, rng, urr_seed, alive, local_kcol, local_kabs = _ce_collision_step(
         active, pid,
         rx, ry, rz, ux, uy, uz, E, wgt, rng, urr_seed,
         cell_idx, mat_idx, univ_idx,
-        sig_t, sig_abs, sig_fiss, sig_nuf,
+        sig_t, sig_abs, sig_fiss, sig_nuf, sig_hl, sig_kf,
         mat_nuc_start_ptr, mat_nuc_count_ptr, mat_kT_ptr,
         mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
         nuc_awr_ptr, nuc_kT_ptr, nuc_fissionable_ptr,
@@ -3588,14 +4020,18 @@ def ce_collision_kernel(
         corr_mu_x_ptr, corr_mu_p_ptr, corr_mu_c_ptr,
         nbody_n_ptr, nbody_mr_ptr, nbody_A_ptr, nbody_Q_ptr,
         sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_n_eout_ptr, sab_n_mu_ptr,
-        sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr,
+        sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr, sab_cont_idx_ptr,
         sab_e_in_ptr, sab_xs_ptr, sab_e_out_ptr, sab_mu_out_ptr,
+        sab_c_e_start_ptr, sab_c_e_count_ptr, sab_c_e_in_ptr,
+        sab_c_tab_start_ptr, sab_c_tab_count_ptr,
+        sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
+        sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
         nuc_urr_idx_ptr,
         urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
         urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
         urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
         urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-        k_eff,
+        k_eff, score_tallies_i,
         fb_rx_ptr, fb_ry_ptr, fb_rz_ptr,
         fb_ux_ptr, fb_uy_ptr, fb_uz_ptr,
         fb_E_ptr, fb_wgt_ptr, fb_count_ptr, fb_cap,
@@ -3638,8 +4074,9 @@ def ce_collision_kernel(
         wgt_cutoff, wgt_survive,
         BLOCK_SIZE, INF_DIST,
         IS_EIGENVALUE, CREATE_FISSION_FIXED, SURVIVAL_BIASING,
-        SCORE_COLLISION_TALLIES, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
-        HAS_SAB, HAS_URR, HAS_FISSION, HAS_KM, HAS_CORR, HAS_NBODY,
+        HAS_COLLISION_TALLIES, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
+        HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
+        HAS_SAB, HAS_SAB_CONT, HAS_URR, HAS_FISSION, HAS_KM, HAS_CORR, HAS_NBODY,
         HAS_WW, WW_MESH_TYPE, WW_REG_ZUNB,
     )
 
@@ -3672,9 +4109,9 @@ def ce_collision_kernel(
 
 @triton.jit(
     do_not_specialize=(
-        "n_wave", "root_universe_idx", "n_cells", "n_mats", "n_univs",
+        "n_wave", "root_universe_idx", "n_cells", "n_mats", "n_univs", "n_surfs",
         "max_particle_events", "n_tallies", "fb_cap",
-        "ww_active", "ww_n_mesh", "ww_n_ebins",
+        "score_tallies_i", "ww_active", "ww_n_mesh", "ww_n_ebins",
         "ww_reg_nx", "ww_reg_ny", "ww_reg_nz",
         "ww_cyl_nr", "ww_cyl_nphi", "ww_cyl_nz",
         "ww_max_split", "sec_cap",
@@ -3688,7 +4125,7 @@ def ce_transport_persistent_kernel(
     wave_ux_ptr, wave_uy_ptr, wave_uz_ptr,
     wave_E_ptr, wave_wgt_ptr, wave_rng_ptr, wave_last_surf_ptr,
     # Geometry
-    root_universe_idx, n_cells, n_mats, n_univs,
+    root_universe_idx, n_cells, n_mats, n_univs, n_surfs,
     surf_type_ptr, surf_bc_ptr, surf_albedo_ptr,
     surf_c0_ptr, surf_c1_ptr, surf_c2_ptr, surf_c3_ptr,
     cell_fill_type_ptr, cell_fill_idx_ptr,
@@ -3702,10 +4139,12 @@ def ce_transport_persistent_kernel(
     lat_outer_ptr, lat_offset_ptr, lat_univs_ptr,
     surf_nb_start_ptr, surf_nb_count_ptr, surf_nb_cells_ptr, surf_nb_univs_ptr,
     # Material macro XS tables
+    keff_hl, score_tallies_i,
     mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
     mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
     mat_urr_emin_ptr, mat_urr_emax_ptr,
     mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
+    mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
     # CE Nuclear Data
     mat_nuc_start_ptr, mat_nuc_count_ptr, mat_kT_ptr,
     mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
@@ -3715,6 +4154,7 @@ def ce_transport_persistent_kernel(
     nuc_elastic_ang_ptr, nuc_rx_start_ptr, nuc_rx_count_ptr,
     nuc_fiss_rx_start_ptr, nuc_fiss_rx_count_ptr,
     e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+    nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
     rx_cm_ptr, rx_thresh_idx_ptr, rx_xs_start_ptr, rx_xs_count_ptr,
     rx_prod_start_ptr, rx_prod_count_ptr, rx_xs_data_ptr,
     prod_yield_func_ptr, prod_yield_const_ptr, prod_dist_start_ptr, prod_dist_count_ptr,
@@ -3737,8 +4177,12 @@ def ce_transport_persistent_kernel(
     corr_mu_x_ptr, corr_mu_p_ptr, corr_mu_c_ptr,
     nbody_n_ptr, nbody_mr_ptr, nbody_A_ptr, nbody_Q_ptr,
     sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_n_eout_ptr, sab_n_mu_ptr,
-    sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr,
+    sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr, sab_cont_idx_ptr,
     sab_e_in_ptr, sab_xs_ptr, sab_e_out_ptr, sab_mu_out_ptr,
+    sab_c_e_start_ptr, sab_c_e_count_ptr, sab_c_e_in_ptr,
+    sab_c_tab_start_ptr, sab_c_tab_count_ptr,
+    sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
+    sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
     urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
@@ -3759,9 +4203,10 @@ def ce_transport_persistent_kernel(
     tally_cell_idx_ptr, tally_cell_stride_ptr,
     tally_mat_idx_ptr, tally_mat_stride_ptr,
     tally_univ_idx_ptr, tally_univ_stride_ptr,
+    tally_surf_idx_ptr, tally_surf_stride_ptr,
     ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
     efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
-    cell_lut_ptr, mat_lut_ptr, univ_lut_ptr,
+    cell_lut_ptr, mat_lut_ptr, univ_lut_ptr, surf_lut_ptr,
     mesh_nx_ptr, mesh_ny_ptr, mesh_nz_ptr,
     mesh_llx_ptr, mesh_lly_ptr, mesh_llz_ptr,
     mesh_urx_ptr, mesh_ury_ptr, mesh_urz_ptr,
@@ -3799,13 +4244,17 @@ def ce_transport_persistent_kernel(
     IS_EIGENVALUE: tl.constexpr,
     CREATE_FISSION_FIXED: tl.constexpr,
     SURVIVAL_BIASING: tl.constexpr,
-    SCORE_TALLIES: tl.constexpr,
-    SCORE_COLLISION_TALLIES: tl.constexpr,
+    HAS_TALLIES: tl.constexpr,
+    HAS_COLLISION_TALLIES: tl.constexpr,
+    HAS_SURFACE_TALLIES: tl.constexpr,
     HAS_REG_MESH: tl.constexpr,
     HAS_CYL_MESH: tl.constexpr,
     HAS_EFUNC: tl.constexpr,
+    HAS_HEATING_LOCAL: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
     HAS_MAT_MACRO: tl.constexpr,
     HAS_SAB: tl.constexpr,
+    HAS_SAB_CONT: tl.constexpr,
     HAS_URR: tl.constexpr,
     HAS_FISSION: tl.constexpr,
     HAS_KM: tl.constexpr,
@@ -3865,6 +4314,8 @@ def ce_transport_persistent_kernel(
     sig_abs = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
     sig_fiss = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
     sig_nuf = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
+    sig_hl = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
+    sig_kf = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
 
     local_kcol = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
     local_kabs = tl.zeros([BLOCK_SIZE], dtype=tl.float64)
@@ -3903,29 +4354,35 @@ def ce_transport_persistent_kernel(
         need_xs = alive & (mat_idx != cached_mat)
         if tl.sum(need_xs.to(tl.int32), axis=0) > 0:
             is_mat = need_xs & (mat_idx >= 0)
-            st_n, sa_n, sf_n, snf_n = _ce_eval_mat_xs_fast(
-                mat_idx, E, urr_seed, is_mat,
+            st_n, sa_n, sf_n, snf_n, shl_n, skf_n = _ce_eval_mat_xs_fast(
+                mat_idx, E, urr_seed, is_mat, keff_hl,
                 mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
                 mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
                 mat_urr_emin_ptr, mat_urr_emax_ptr,
                 mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
+                mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
                 mat_nuc_start_ptr, mat_nuc_count_ptr,
                 mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
                 nuc_e_start_ptr, nuc_e_count_ptr,
                 nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
                 e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+                nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
                 sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
                 nuc_urr_idx_ptr,
                 urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
                 urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
                 urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
                 urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-                HAS_MAT_MACRO, HAS_SAB, HAS_URR,
+                HAS_MAT_MACRO, HAS_SAB, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
             )
             sig_t = tl.where(need_xs, tl.where(is_mat, st_n, 0.0), sig_t)
             sig_abs = tl.where(need_xs, tl.where(is_mat, sa_n, 0.0), sig_abs)
             sig_fiss = tl.where(need_xs, tl.where(is_mat, sf_n, 0.0), sig_fiss)
             sig_nuf = tl.where(need_xs, tl.where(is_mat, snf_n, 0.0), sig_nuf)
+            if HAS_HEATING_LOCAL:
+                sig_hl = tl.where(need_xs, tl.where(is_mat, shl_n, 0.0), sig_hl)
+            if HAS_KAPPA_FISSION:
+                sig_kf = tl.where(need_xs, tl.where(is_mat, skf_n, 0.0), sig_kf)
             cached_mat = tl.where(need_xs, mat_idx, cached_mat)
 
         # Sample distance to collision
@@ -3939,36 +4396,38 @@ def ce_transport_persistent_kernel(
         if IS_EIGENVALUE:
             local_ktra = tl.where(has_xs, local_ktra + wgt * d_step * sig_nuf, local_ktra)
 
-        if SCORE_TALLIES:
-            _ce_score_tallies(
-                alive, EST_TRACKLENGTH,
-                rx, ry, rz, ux, uy, uz, inv_ux, inv_uy, inv_uz,
-                d_step, E, wgt, cell_idx, mat_idx, univ_idx,
-                sig_t, sig_abs, sig_fiss, sig_nuf,
-                lane_id, n_tallies, n_cells, n_mats, n_univs,
-                tally_est_ptr, tally_buf_off_ptr, tally_n_vals_ptr, tally_stripes_ptr,
-                tally_n_scores_ptr, tally_score_start_ptr, tally_score_codes_ptr,
-                tally_mesh_idx_ptr, tally_mesh_stride_ptr, tally_mesh_type_ptr,
-                tally_ce_e_idx_ptr, tally_e_stride_ptr, tally_efunc_idx_ptr,
-                tally_pfilt_bin_ptr, tally_pfilt_stride_ptr,
-                tally_cell_idx_ptr, tally_cell_stride_ptr,
-                tally_mat_idx_ptr, tally_mat_stride_ptr,
-                tally_univ_idx_ptr, tally_univ_stride_ptr,
-                ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
-                efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
-                cell_lut_ptr, mat_lut_ptr, univ_lut_ptr,
-                mesh_nx_ptr, mesh_ny_ptr, mesh_nz_ptr,
-                mesh_llx_ptr, mesh_lly_ptr, mesh_llz_ptr,
-                mesh_urx_ptr, mesh_ury_ptr, mesh_urz_ptr,
-                mesh_wx_ptr, mesh_wy_ptr, mesh_wz_ptr,
-                mesh_iwx_ptr, mesh_iwy_ptr, mesh_iwz_ptr, mesh_zunb_ptr,
-                cyl_nr_ptr, cyl_nphi_ptr, cyl_nz_ptr,
-                cyl_ox_ptr, cyl_oy_ptr, cyl_oz_ptr,
-                cyl_r_start_ptr, cyl_phi_start_ptr, cyl_z_start_ptr,
-                cyl_r_grid_ptr, cyl_phi_grid_ptr, cyl_z_grid_ptr,
-                tally_batch_buf_ptr,
-                INF_DIST, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
-            )
+        if HAS_TALLIES:
+            if score_tallies_i != 0:
+                _ce_score_tallies(
+                    alive, EST_TRACKLENGTH,
+                    rx, ry, rz, ux, uy, uz, inv_ux, inv_uy, inv_uz,
+                    d_step, E, wgt, cell_idx, mat_idx, univ_idx,
+                    sig_t, sig_abs, sig_fiss, sig_nuf, sig_hl, sig_kf,
+                    lane_id, n_tallies, n_cells, n_mats, n_univs,
+                    tally_est_ptr, tally_buf_off_ptr, tally_n_vals_ptr, tally_stripes_ptr,
+                    tally_n_scores_ptr, tally_score_start_ptr, tally_score_codes_ptr,
+                    tally_mesh_idx_ptr, tally_mesh_stride_ptr, tally_mesh_type_ptr,
+                    tally_ce_e_idx_ptr, tally_e_stride_ptr, tally_efunc_idx_ptr,
+                    tally_pfilt_bin_ptr, tally_pfilt_stride_ptr,
+                    tally_cell_idx_ptr, tally_cell_stride_ptr,
+                    tally_mat_idx_ptr, tally_mat_stride_ptr,
+                    tally_univ_idx_ptr, tally_univ_stride_ptr,
+                    ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
+                    efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
+                    cell_lut_ptr, mat_lut_ptr, univ_lut_ptr,
+                    mesh_nx_ptr, mesh_ny_ptr, mesh_nz_ptr,
+                    mesh_llx_ptr, mesh_lly_ptr, mesh_llz_ptr,
+                    mesh_urx_ptr, mesh_ury_ptr, mesh_urz_ptr,
+                    mesh_wx_ptr, mesh_wy_ptr, mesh_wz_ptr,
+                    mesh_iwx_ptr, mesh_iwy_ptr, mesh_iwz_ptr, mesh_zunb_ptr,
+                    cyl_nr_ptr, cyl_nphi_ptr, cyl_nz_ptr,
+                    cyl_ox_ptr, cyl_oy_ptr, cyl_oz_ptr,
+                    cyl_r_start_ptr, cyl_phi_start_ptr, cyl_z_start_ptr,
+                    cyl_r_grid_ptr, cyl_phi_grid_ptr, cyl_z_grid_ptr,
+                    tally_batch_buf_ptr,
+                    INF_DIST, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
+                    HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
+                )
 
         # Advance position
         rx = tl.where(alive, rx + d_step * ux, rx)
@@ -3982,6 +4441,29 @@ def ce_transport_persistent_kernel(
         is_refl = is_cross & (~hit_is_lat) & (hit_bc == BC_REFLECTIVE)
         is_white = (is_cross & (~hit_is_lat) & (hit_bc == BC_WHITE)) if HAS_WHITE_BC else tl.zeros([BLOCK_SIZE], dtype=tl.int1)
         is_trans = is_cross & (~is_vac) & (~is_refl) & (~is_white)
+
+        wgt_pre_bc = wgt
+        if HAS_SURFACE_TALLIES:
+            if score_tallies_i != 0:
+                is_surf_cross = is_cross & (~hit_is_lat) & (hit_surf >= 0)
+                _ce_score_surface_tallies(
+                    is_surf_cross, hit_surf, ux, uy, uz, hit_nx, hit_ny, hit_nz, E, wgt_pre_bc,
+                    cell_idx, mat_idx, univ_idx,
+                    lane_id, n_tallies, n_cells, n_mats, n_univs, n_surfs,
+                    tally_est_ptr, tally_buf_off_ptr, tally_n_vals_ptr, tally_stripes_ptr,
+                    tally_n_scores_ptr, tally_score_start_ptr, tally_score_codes_ptr,
+                    tally_ce_e_idx_ptr, tally_e_stride_ptr, tally_efunc_idx_ptr,
+                    tally_pfilt_bin_ptr, tally_pfilt_stride_ptr,
+                    tally_cell_idx_ptr, tally_cell_stride_ptr,
+                    tally_mat_idx_ptr, tally_mat_stride_ptr,
+                    tally_univ_idx_ptr, tally_univ_stride_ptr,
+                    tally_surf_idx_ptr, tally_surf_stride_ptr,
+                    ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
+                    efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
+                    cell_lut_ptr, mat_lut_ptr, univ_lut_ptr, surf_lut_ptr,
+                    tally_batch_buf_ptr,
+                    HAS_EFUNC,
+                )
 
         local_leak = tl.where(is_vac, local_leak + wgt, local_leak)
         alive = alive & (~is_vac)
@@ -4019,6 +4501,28 @@ def ce_transport_persistent_kernel(
                 inv_uy = tl.where(is_white, _safe_inv(uy, INF_DIST), inv_uy)
                 inv_uz = tl.where(is_white, _safe_inv(uz, INF_DIST), inv_uz)
 
+        if HAS_SURFACE_TALLIES:
+            if score_tallies_i != 0:
+                is_rw_cross = (is_refl | is_white) & (hit_surf >= 0)
+                _ce_score_surface_tallies(
+                    is_rw_cross, hit_surf, ux, uy, uz, hit_nx, hit_ny, hit_nz, E, wgt_pre_bc,
+                    cell_idx, mat_idx, univ_idx,
+                    lane_id, n_tallies, n_cells, n_mats, n_univs, n_surfs,
+                    tally_est_ptr, tally_buf_off_ptr, tally_n_vals_ptr, tally_stripes_ptr,
+                    tally_n_scores_ptr, tally_score_start_ptr, tally_score_codes_ptr,
+                    tally_ce_e_idx_ptr, tally_e_stride_ptr, tally_efunc_idx_ptr,
+                    tally_pfilt_bin_ptr, tally_pfilt_stride_ptr,
+                    tally_cell_idx_ptr, tally_cell_stride_ptr,
+                    tally_mat_idx_ptr, tally_mat_stride_ptr,
+                    tally_univ_idx_ptr, tally_univ_stride_ptr,
+                    tally_surf_idx_ptr, tally_surf_stride_ptr,
+                    ce_efilt_start_ptr, ce_efilt_count_ptr, ce_efilt_edges_ptr,
+                    efunc_start_ptr, efunc_count_ptr, efunc_interp_ptr, efunc_e_ptr, efunc_y_ptr,
+                    cell_lut_ptr, mat_lut_ptr, univ_lut_ptr, surf_lut_ptr,
+                    tally_batch_buf_ptr,
+                    HAS_EFUNC,
+                )
+
         last_surf = tl.where(is_cross, tl.where(hit_is_lat, -1, hit_surf), last_surf)
 
         if HAS_WW:
@@ -4049,7 +4553,7 @@ def ce_transport_persistent_kernel(
                 is_col, lane_id,
                 rx, ry, rz, ux, uy, uz, E, wgt, rng, urr_seed,
                 cell_idx, mat_idx, univ_idx,
-                sig_t, sig_abs, sig_fiss, sig_nuf,
+                sig_t, sig_abs, sig_fiss, sig_nuf, sig_hl, sig_kf,
                 mat_nuc_start_ptr, mat_nuc_count_ptr, mat_kT_ptr,
                 mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
                 nuc_awr_ptr, nuc_kT_ptr, nuc_fissionable_ptr,
@@ -4080,14 +4584,18 @@ def ce_transport_persistent_kernel(
                 corr_mu_x_ptr, corr_mu_p_ptr, corr_mu_c_ptr,
                 nbody_n_ptr, nbody_mr_ptr, nbody_A_ptr, nbody_Q_ptr,
                 sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_n_eout_ptr, sab_n_mu_ptr,
-                sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr,
+                sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr, sab_cont_idx_ptr,
                 sab_e_in_ptr, sab_xs_ptr, sab_e_out_ptr, sab_mu_out_ptr,
+                sab_c_e_start_ptr, sab_c_e_count_ptr, sab_c_e_in_ptr,
+                sab_c_tab_start_ptr, sab_c_tab_count_ptr,
+                sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
+                sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
                 nuc_urr_idx_ptr,
                 urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
                 urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
                 urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
                 urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-                k_eff,
+                k_eff, score_tallies_i,
                 fb_rx_ptr, fb_ry_ptr, fb_rz_ptr,
                 fb_ux_ptr, fb_uy_ptr, fb_uz_ptr,
                 fb_E_ptr, fb_wgt_ptr, fb_count_ptr, fb_cap,
@@ -4130,8 +4638,9 @@ def ce_transport_persistent_kernel(
                 wgt_cutoff, wgt_survive,
                 BLOCK_SIZE, INF_DIST,
                 IS_EIGENVALUE, CREATE_FISSION_FIXED, SURVIVAL_BIASING,
-                SCORE_COLLISION_TALLIES, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
-                HAS_SAB, HAS_URR, HAS_FISSION, HAS_KM, HAS_CORR, HAS_NBODY,
+                HAS_COLLISION_TALLIES, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
+                HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
+                HAS_SAB, HAS_SAB_CONT, HAS_URR, HAS_FISSION, HAS_KM, HAS_CORR, HAS_NBODY,
                 HAS_WW, WW_MESH_TYPE, WW_REG_ZUNB,
             )
             if IS_EIGENVALUE:

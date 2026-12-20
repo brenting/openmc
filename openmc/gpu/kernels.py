@@ -697,16 +697,17 @@ def _locate_and_distance(
 
                 d_lat = tl.minimum(dx_l, tl.minimum(dy_l, dz_l))
 
+                in_lat_tile = is_lat & (lat_u >= 0)
                 tol_lat = tl.maximum(tl.full(rx.shape, COINC_TOL, F_DTYPE), d_min * REL_TOL)
-                lat_better = valid_lat & (d_lat < d_min - tol_lat)
+                lat_better = in_lat_tile & (d_lat < d_min - tol_lat)
                 d_min = tl.where(lat_better, d_lat, d_min)
                 hit_is_lat = tl.where(lat_better, True, hit_is_lat)
                 hit_surf = tl.where(lat_better, -1, hit_surf)
                 hit_bc = tl.where(lat_better, BC_TRANSMISSION, hit_bc)
 
-                loc_rx = tl.where(valid_lat, new_rx, loc_rx)
-                loc_ry = tl.where(valid_lat, new_ry, loc_ry)
-                loc_rz = tl.where(valid_lat, new_rz, loc_rz)
+                loc_rx = tl.where(in_lat_tile, new_rx, loc_rx)
+                loc_ry = tl.where(in_lat_tile, new_ry, loc_ry)
+                loc_rz = tl.where(in_lat_tile, new_rz, loc_rz)
                 curr_u = tl.where(is_lat, lat_u, curr_u)
 
             still_desc = (is_univ & (fidx >= 0)) | (is_lat & (lat_u >= 0))

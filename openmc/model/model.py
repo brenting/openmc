@@ -6,6 +6,7 @@ from functools import cache
 from pathlib import Path
 import math
 from numbers import Integral, Real
+import os
 import random
 import re
 from tempfile import TemporaryDirectory
@@ -880,7 +881,7 @@ class Model:
         event_based: bool | None = None,
         export_model_xml: bool = True,
         apply_tally_results: bool = False,
-        gpu: bool = False,
+        gpu: bool | None = None,
         gpu_options: dict[str, Any] | None = None,
         **export_kwargs,
     ) -> Path:
@@ -970,6 +971,13 @@ class Model:
             # Record modification times before execution.
             existing = {sp: sp.stat().st_mtime_ns
                         for sp in output_dir.glob('statepoint.*.h5')}
+
+            if gpu is None:
+                gpu = os.environ.get("OPENMC_GPU", "").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                )
 
             if gpu:
                 opts = dict(gpu_options) if gpu_options is not None else {}
