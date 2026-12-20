@@ -11,6 +11,7 @@ import pytest
 import openmc
 
 XS_XML = Path(os.environ.get("OPENMC_CROSS_SECTIONS", str(Path.home() / "nndc_hdf5" / "cross_sections.xml")))
+CARBON_NUC = "C0" if (XS_XML.exists() and 'materials="C0"' in XS_XML.read_text()) else "C12"
 
 pytestmark = [
     pytest.mark.skipif(not openmc.gpu.is_gpu_available(), reason="CUDA GPU + Triton required"),
@@ -73,7 +74,7 @@ def _assert_tally_close(
         )
 
 
-@pytest.mark.parametrize("nuclide,src_E", [("H1", 1.0e6), ("B10", 1.0e6), ("C0", 14.0e6), ("Pb208", 14.0e6)])
+@pytest.mark.parametrize("nuclide,src_E", [("H1", 1.0e6), ("B10", 1.0e6), (CARBON_NUC, 14.0e6), ("Pb208", 14.0e6)])
 def test_gpu_ce_single_nuclide_spectra(nuclide: str, src_E: float, tmp_path: Path):
     """Compare single-nuclide slowing-down & (n,2n)/inelastic flux spectra on GPU vs CPU."""
     mat = openmc.Material()
@@ -157,7 +158,7 @@ def test_gpu_ce_cylindrical_mesh_and_dose_filter(tmp_path: Path):
     b4c.set_density("g/cm3", 2.52)
     b4c.add_nuclide("B10", 0.8)
     b4c.add_nuclide("B11", 3.2)
-    b4c.add_nuclide("C0", 1.0)
+    b4c.add_nuclide(CARBON_NUC, 1.0)
 
     r_max = openmc.ZCylinder(r=30.0, boundary_type="vacuum")
     z0 = openmc.ZPlane(z0=-20.0, boundary_type="vacuum")
@@ -219,7 +220,7 @@ def test_gpu_ce_weight_windows_otf_and_hdf5(tmp_path: Path):
     b4c.set_density("g/cm3", 2.52)
     b4c.add_nuclide("B10", 0.8)
     b4c.add_nuclide("B11", 3.2)
-    b4c.add_nuclide("C0", 1.0)
+    b4c.add_nuclide(CARBON_NUC, 1.0)
 
     r_max = openmc.ZCylinder(r=40.0, boundary_type="vacuum")
     z0 = openmc.ZPlane(z0=-20.0, boundary_type="vacuum")
@@ -588,7 +589,7 @@ def test_gpu_ce_multi_gpu_consistency(tmp_path: Path):
     b4c.set_density("g/cm3", 2.52)
     b4c.add_nuclide("B10", 0.8)
     b4c.add_nuclide("B11", 3.2)
-    b4c.add_nuclide("C0", 1.0)
+    b4c.add_nuclide(CARBON_NUC, 1.0)
     r_max = openmc.ZCylinder(r=40.0, boundary_type="vacuum")
     z0 = openmc.ZPlane(z0=-20.0, boundary_type="vacuum")
     z1 = openmc.ZPlane(z0=0.0)
@@ -653,3 +654,407 @@ def test_gpu_ce_multi_gpu_consistency(tmp_path: Path):
     with openmc.StatePoint(sp_wc) as sc, openmc.StatePoint(sp_wg) as sg:
         tc, tg = sc.get_tally(name="det_flux"), sg.get_tally(name="det_flux")
         _assert_tally_close(tc.mean, tc.std_dev, tg.mean, tg.std_dev, label="mgpu_ww_det_flux")
+
+
+def _is_endfb81_library(xml_path: Path) -> bool:
+    """Return True if xml_path provides multi-temperature U235 with MT=901 and c_H_in_H2O."""
+    if not xml_path.exists():
+        return False
+    try:
+        import h5py
+        from openmc.gpu.ce_xs_ir import _parse_cross_sections_xml
+
+        nmap, tmap = _parse_cross_sections_xml(xml_path)
+        if "U235" not in nmap or "c_H_in_H2O" not in tmap:
+            return False
+        with h5py.File(nmap["U235"], "r") as f:
+            g = f[list(f.keys())[0]]
+            return "reaction_901" in g["reactions"] and "900K" in g["kTs"]
+    except Exception:
+        return False
+
+
+HAS_ENDFB81 = _is_endfb81_library(XS_XML)
+
+
+def test_ce_heating_local_and_kappa_fission(tmp_path):
+    """Verify heating-local (eigenvalue kerma re-weighting + fixed-source) and kappa-fission vs CPU."""
+    import h5py
+
+    if not HAS_ENDFB81:
+        pytest.skip(f"OPENMC_CROSS_SECTIONS ({XS_XML}) does not provide ENDF/B-VIII.1 MT=901 heating-local")
+
+    # 1) Eigenvalue UO2 + H2O pincell with k_eff != 1 (tests keff * kerma_non_fiss + kerma_fiss)
+    fuel = openmc.Material(name="UO2")
+    fuel.set_density("g/cm3", 10.4)
+    fuel.add_nuclide("U235", 0.05)
+    fuel.add_nuclide("U238", 0.95)
+    fuel.add_nuclide("O16", 2.0)
+
+    water = openmc.Material(name="H2O")
+    water.set_density("g/cm3", 1.0)
+    water.add_nuclide("H1", 2.0)
+    water.add_nuclide("O16", 1.0)
+    water.add_s_alpha_beta("c_H_in_H2O")
+
+    r_f = openmc.ZCylinder(r=0.41)
+    box = openmc.model.RectangularPrism(1.26, 1.26, boundary_type="reflective")
+    z0 = openmc.ZPlane(z0=-5.0, boundary_type="reflective")
+    z1 = openmc.ZPlane(z0=5.0, boundary_type="reflective")
+    c_f = openmc.Cell(fill=fuel, region=-r_f & +z0 & -z1)
+    c_w = openmc.Cell(fill=water, region=+r_f & -box & +z0 & -z1)
+
+    settings = openmc.Settings()
+    settings.run_mode = "eigenvalue"
+    settings.particles = 4000
+    settings.batches = 25
+    settings.inactive = 5
+    settings.seed = 401
+    settings.source = openmc.IndependentSource(
+        space=openmc.stats.Box((-0.4, -0.4, -4.0), (0.4, 0.4, 4.0)),
+        constraints={"fissionable": True},
+    )
+
+    t_glob = openmc.Tally(name="global_scores")
+    t_glob.scores = ["fission", "nu-fission", "kappa-fission", "heating-local", "absorption", "scatter"]
+
+    mesh = openmc.RegularMesh()
+    mesh.dimension = [4, 4]
+    mesh.lower_left = [-0.63, -0.63]
+    mesh.upper_right = [0.63, 0.63]
+    t_mesh = openmc.Tally(name="mesh_hl")
+    t_mesh.filters = [openmc.MeshFilter(mesh)]
+    t_mesh.scores = ["flux", "heating-local"]
+
+    mats = openmc.Materials([fuel, water])
+    mats.cross_sections = str(XS_XML)
+    model_eig = openmc.Model(openmc.Geometry([c_f, c_w]), mats, settings, openmc.Tallies([t_glob, t_mesh]))
+
+    c_dir = tmp_path / "eig_cpu"
+    p_dir = tmp_path / "eig_pers"
+    e_dir = tmp_path / "eig_evt"
+    for d in (c_dir, p_dir, e_dir):
+        d.mkdir()
+    sp_c = Path(model_eig.run(cwd=str(c_dir), output=False))
+    sp_p = Path(model_eig.run(cwd=str(p_dir), gpu=True, gpu_options={"transport_mode": "persistent"}, output=False))
+    sp_e = Path(model_eig.run(cwd=str(e_dir), gpu=True, gpu_options={"transport_mode": "event"}, output=False))
+
+    with openmc.StatePoint(sp_c) as sc:
+        keff_c = sc.keff
+        tg_c = sc.get_tally(name="global_scores")
+        tm_c = sc.get_tally(name="mesh_hl")
+        for mode_name, sp_g in [("persistent", sp_p), ("event", sp_e)]:
+            with h5py.File(sp_g, "r") as fh:
+                assert int(fh.attrs.get("gpu_lost_particles", -1)) == 0
+            with openmc.StatePoint(sp_g) as sg:
+                z = abs(sg.keff.n - keff_c.n) / max(np.hypot(keff_c.s, sg.keff.s), 1e-6)
+                assert z < 3.5, f"heating-local eig ({mode_name}) keff: CPU={keff_c}, GPU={sg.keff} (z={z:.2f})"
+                tg_g = sg.get_tally(name="global_scores")
+                for score in ["fission", "nu-fission", "kappa-fission", "heating-local", "absorption", "scatter"]:
+                    _assert_tally_close(
+                        tg_c.get_values(scores=[score], value="mean"),
+                        tg_c.get_values(scores=[score], value="std_dev"),
+                        tg_g.get_values(scores=[score], value="mean"),
+                        tg_g.get_values(scores=[score], value="std_dev"),
+                        max_z=3.5,
+                        label=f"eig_{mode_name}_{score}",
+                    )
+                tm_g = sg.get_tally(name="mesh_hl")
+                _assert_tally_close(
+                    tm_c.get_values(scores=["heating-local"], value="mean"),
+                    tm_c.get_values(scores=["heating-local"], value="std_dev"),
+                    tm_g.get_values(scores=["heating-local"], value="mean"),
+                    tm_g.get_values(scores=["heating-local"], value="std_dev"),
+                    max_z=3.5,
+                    label=f"eig_{mode_name}_mesh_hl",
+                )
+
+    # 2) Fixed-source test (keff_hl = 1.0, un-reweighted MT=901)
+    r_vac = openmc.ZCylinder(r=15.0, boundary_type="vacuum")
+    zf0 = openmc.ZPlane(z0=-15.0, boundary_type="vacuum")
+    zf1 = openmc.ZPlane(z0=15.0, boundary_type="vacuum")
+    c_fs = openmc.Cell(fill=fuel, region=-r_vac & +zf0 & -zf1)
+    s_fs = openmc.Settings()
+    s_fs.run_mode = "fixed source"
+    s_fs.particles = 5000
+    s_fs.batches = 10
+    s_fs.seed = 402
+    s_fs.create_fission_neutrons = False
+    s_fs.source = openmc.IndependentSource(
+        space=openmc.stats.Point((0.0, 0.0, 0.0)),
+        angle=openmc.stats.Isotropic(),
+        energy=openmc.stats.Discrete([1.0e6], [1.0]),
+    )
+    t_fs = openmc.Tally(name="fs_hl_kf")
+    t_fs.scores = ["heating-local", "kappa-fission", "fission"]
+    mats_fs = openmc.Materials([fuel])
+    mats_fs.cross_sections = str(XS_XML)
+    model_fs = openmc.Model(openmc.Geometry([c_fs]), mats_fs, s_fs, openmc.Tallies([t_fs]))
+    fc_dir, fg_dir = tmp_path / "fs_cpu", tmp_path / "fs_gpu"
+    fc_dir.mkdir()
+    fg_dir.mkdir()
+    sp_fc = Path(model_fs.run(cwd=str(fc_dir), output=False))
+    sp_fg = Path(model_fs.run(cwd=str(fg_dir), gpu=True, output=False))
+    with openmc.StatePoint(sp_fc) as sc, openmc.StatePoint(sp_fg) as sg:
+        tc, tg = sc.get_tally(name="fs_hl_kf"), sg.get_tally(name="fs_hl_kf")
+        for score in ["heating-local", "kappa-fission", "fission"]:
+            _assert_tally_close(
+                tc.get_values(scores=[score], value="mean"),
+                tc.get_values(scores=[score], value="std_dev"),
+                tg.get_values(scores=[score], value="mean"),
+                tg.get_values(scores=[score], value="std_dev"),
+                max_z=3.5,
+                label=f"fs_{score}",
+            )
+
+
+def test_ce_surface_filter_current(tmp_path):
+    """Verify SurfaceFilter + current/flux signs on vacuum, transmission, and reflective surfaces."""
+    water = openmc.Material(name="H2O")
+    water.set_density("g/cm3", 1.0)
+    water.add_nuclide("H1", 2.0)
+    water.add_nuclide("O16", 1.0)
+
+    cyl = openmc.ZCylinder(r=8.0, boundary_type="vacuum")
+    zmin = openmc.ZPlane(z0=-10.0, boundary_type="vacuum")
+    zmid = openmc.ZPlane(z0=0.0, boundary_type="transmission")
+    zmax = openmc.ZPlane(z0=10.0, boundary_type="vacuum")
+    xrefl = openmc.XPlane(x0=-4.0, boundary_type="reflective")
+
+    c_bot = openmc.Cell(fill=water, region=-cyl & +xrefl & +zmin & -zmid)
+    c_top = openmc.Cell(fill=water, region=-cyl & +xrefl & +zmid & -zmax)
+
+    settings = openmc.Settings()
+    settings.run_mode = "fixed source"
+    settings.particles = 10000
+    settings.batches = 10
+    settings.seed = 403
+    settings.source = openmc.IndependentSource(
+        space=openmc.stats.Point((0.0, 0.0, -2.0)),
+        angle=openmc.stats.Isotropic(),
+        energy=openmc.stats.Discrete([1.0e6], [1.0]),
+    )
+
+    t_surf = openmc.Tally(name="surf_curr_flux")
+    t_surf.filters = [openmc.SurfaceFilter([cyl.id, zmin.id, zmax.id, zmid.id, xrefl.id])]
+    t_surf.scores = ["current", "flux"]
+
+    mats = openmc.Materials([water])
+    mats.cross_sections = str(XS_XML)
+    model = openmc.Model(openmc.Geometry([c_bot, c_top]), mats, settings, openmc.Tallies([t_surf]))
+
+    c_dir, p_dir, e_dir = tmp_path / "cpu", tmp_path / "pers", tmp_path / "evt"
+    for d in (c_dir, p_dir, e_dir):
+        d.mkdir()
+    sp_c = Path(model.run(cwd=str(c_dir), output=False))
+    sp_p = Path(model.run(cwd=str(p_dir), gpu=True, gpu_options={"transport_mode": "persistent"}, output=False))
+    sp_e = Path(model.run(cwd=str(e_dir), gpu=True, gpu_options={"transport_mode": "event"}, output=False))
+
+    with openmc.StatePoint(sp_c) as sc:
+        tc = sc.get_tally(name="surf_curr_flux")
+        c_curr = tc.get_values(scores=["current"], value="mean").ravel()
+        c_curr_s = tc.get_values(scores=["current"], value="std_dev").ravel()
+        c_flux = tc.get_values(scores=["flux"], value="mean").ravel()
+        c_flux_s = tc.get_values(scores=["flux"], value="std_dev").ravel()
+        for mode_name, sp_g in [("persistent", sp_p), ("event", sp_e)]:
+            with openmc.StatePoint(sp_g) as sg:
+                tg = sg.get_tally(name="surf_curr_flux")
+                g_curr = tg.get_values(scores=["current"], value="mean").ravel()
+                g_curr_s = tg.get_values(scores=["current"], value="std_dev").ravel()
+                g_flux = tg.get_values(scores=["flux"], value="mean").ravel()
+                g_flux_s = tg.get_values(scores=["flux"], value="std_dev").ravel()
+
+                # Exact sign checks: cyl > 0, zmin < 0, zmax > 0, reflective net current == 0
+                assert g_curr[0] > 0.0
+                assert g_curr[1] < 0.0
+                assert g_curr[2] > 0.0
+                assert abs(g_curr[4]) < 1e-12
+                assert g_flux[4] > 0.0
+
+                for bi in range(5):
+                    denom = max(np.hypot(c_curr_s[bi], g_curr_s[bi]), 1e-3)
+                    z_c = abs(g_curr[bi] - c_curr[bi]) / denom
+                    assert z_c < 3.5, (
+                        f"surf current ({mode_name}) bin {bi}: CPU={c_curr[bi]:.5f}, GPU={g_curr[bi]:.5f} (z={z_c:.2f})"
+                    )
+                _assert_tally_close(c_flux, c_flux_s, g_flux, g_flux_s, max_z=4.0, label=f"surf_flux_{mode_name}")
+
+
+def test_ce_rect_lattice_outer_universe(tmp_path):
+    """Verify RectLattice with outer universe inside a larger ZCylinder has lost=0 and matches CPU."""
+    import h5py
+
+    fuel = openmc.Material(name="UO2")
+    fuel.set_density("g/cm3", 10.4)
+    fuel.add_nuclide("U235", 0.0495)
+    fuel.add_nuclide("U238", 0.9505)
+    fuel.add_nuclide("O16", 2.0)
+
+    water = openmc.Material(name="H2O")
+    water.set_density("g/cm3", 0.7)
+    water.add_nuclide("H1", 2.0)
+    water.add_nuclide("O16", 1.0)
+    water.add_s_alpha_beta("c_H_in_H2O")
+
+    r_pin = openmc.ZCylinder(r=0.41)
+    c_fuel = openmc.Cell(fill=fuel, region=-r_pin)
+    c_mod = openmc.Cell(fill=water, region=+r_pin)
+    u_pin = openmc.Universe(cells=[c_fuel, c_mod])
+
+    # Bounded outer moderator universe (matching geometry.py's core_mod_universe pattern!)
+    bx0, bx1 = openmc.XPlane(x0=-10.0), openmc.XPlane(x0=10.0)
+    by0, by1 = openmc.YPlane(y0=-10.0), openmc.YPlane(y0=10.0)
+    bz0, bz1 = openmc.ZPlane(z0=-20.0), openmc.ZPlane(z0=20.0)
+    c_outer = openmc.Cell(fill=water, region=+bx0 & -bx1 & +by0 & -by1 & +bz0 & -bz1)
+    u_outer = openmc.Universe(cells=[c_outer])
+
+    lat = openmc.RectLattice()
+    lat.lower_left = (-1.26, -1.26)
+    lat.pitch = (1.26, 1.26)
+    lat.universes = [[u_pin, u_pin], [u_pin, u_pin]]
+    lat.outer = u_outer
+
+    r_core = openmc.ZCylinder(r=5.0, boundary_type="vacuum")
+    z0 = openmc.ZPlane(z0=-10.0, boundary_type="reflective")
+    z1 = openmc.ZPlane(z0=10.0, boundary_type="reflective")
+    root_cell = openmc.Cell(fill=lat, region=-r_core & +z0 & -z1)
+
+    settings = openmc.Settings()
+    settings.run_mode = "eigenvalue"
+    settings.particles = 3000
+    settings.batches = 25
+    settings.inactive = 5
+    settings.seed = 404
+    settings.source = openmc.IndependentSource(
+        space=openmc.stats.Box((-1.26, -1.26, -5.0), (1.26, 1.26, 5.0)),
+        constraints={"fissionable": True},
+    )
+
+    t_mat = openmc.Tally(name="mat_rx")
+    t_mat.filters = [openmc.MaterialFilter([fuel, water])]
+    t_mat.scores = ["absorption", "fission"]
+
+    mats = openmc.Materials([fuel, water])
+    model = openmc.Model(openmc.Geometry([root_cell]), mats, settings, openmc.Tallies([t_mat]))
+    sp_c, sp_g = _run_cpu_and_gpu(model, tmp_path)
+
+    with h5py.File(sp_g, "r") as fh:
+        assert int(fh.attrs.get("gpu_lost_particles", -1)) == 0
+    with openmc.StatePoint(sp_c) as sc, openmc.StatePoint(sp_g) as sg:
+        z = abs(sg.keff.n - sc.keff.n) / max(np.hypot(sc.keff.s, sg.keff.s), 1e-6)
+        assert z < 3.5, f"RectLattice outer keff mismatch: CPU={sc.keff}, GPU={sg.keff} (z={z:.2f})"
+        tc, tg = sc.get_tally(name="mat_rx"), sg.get_tally(name="mat_rx")
+        _assert_tally_close(tc.mean, tc.std_dev, tg.mean, tg.std_dev, max_z=3.5, label="lat_outer_mat_rx")
+
+
+def test_ce_generations_per_batch(tmp_path):
+    """Verify generations_per_batch > 1 accumulates k_generation and tallies identically to CPU."""
+    fuel = openmc.Material(name="HEU")
+    fuel.set_density("g/cm3", 18.74)
+    fuel.add_nuclide("U235", 0.9371, "wo")
+    fuel.add_nuclide("U238", 0.0629, "wo")
+
+    sph = openmc.Sphere(r=8.7407, boundary_type="vacuum")
+    cell = openmc.Cell(fill=fuel, region=-sph)
+
+    settings = openmc.Settings()
+    settings.run_mode = "eigenvalue"
+    settings.particles = 2000
+    settings.batches = 12
+    settings.inactive = 4
+    settings.generations_per_batch = 3
+    settings.seed = 405
+    settings.source = openmc.IndependentSource(
+        space=openmc.stats.Box((-5.0, -5.0, -5.0), (5.0, 5.0, 5.0)),
+        constraints={"fissionable": True},
+    )
+
+    t = openmc.Tally(name="fiss_rate")
+    t.scores = ["fission", "nu-fission"]
+
+    mats = openmc.Materials([fuel])
+    model = openmc.Model(openmc.Geometry([cell]), mats, settings, openmc.Tallies([t]))
+    sp_c, sp_g = _run_cpu_and_gpu(model, tmp_path)
+
+    with openmc.StatePoint(sp_c) as sc, openmc.StatePoint(sp_g) as sg:
+        assert sg.generations_per_batch == 3
+        assert len(sg.k_generation) == 36
+        assert sg.n_realizations == 8
+        z = abs(sg.keff.n - sc.keff.n) / max(np.hypot(sc.keff.s, sg.keff.s), 1e-6)
+        assert z < 3.5, f"gen_per_batch keff mismatch: CPU={sc.keff}, GPU={sg.keff} (z={z:.2f})"
+        tc, tg = sc.get_tally(name="fiss_rate"), sg.get_tally(name="fiss_rate")
+        _assert_tally_close(tc.mean, tc.std_dev, tg.mean, tg.std_dev, max_z=3.5, label="gen_per_batch_fiss")
+
+
+@pytest.mark.skipif(
+    not HAS_ENDFB81,
+    reason=f"OPENMC_CROSS_SECTIONS ({XS_XML}) does not provide multi-temperature ENDF/B-VIII.1 data",
+)
+def test_ce_multi_temperature_and_cont_sab(tmp_path):
+    """Verify multi-temperature materials (900K/600K/293.6K) and ENDF/B-VIII.1 continuous c_H_in_H2O."""
+    import h5py
+
+    fuel = openmc.Material(name="UO2_900K", temperature=900.0)
+    fuel.set_density("g/cm3", 10.76)
+    fuel.add_nuclide("U235", 0.0495)
+    fuel.add_nuclide("U238", 0.9505)
+    fuel.add_nuclide("O16", 2.0)
+
+    water = openmc.Material(name="H2O_600K", temperature=600.0)
+    water.set_density("g/cm3", 0.687)
+    water.add_nuclide("H1", 2.0)
+    water.add_nuclide("O16", 1.0)
+    water.add_s_alpha_beta("c_H_in_H2O")
+
+    steel = openmc.Material(name="Fe_294K", temperature=293.6)
+    steel.set_density("g/cm3", 7.85)
+    steel.add_nuclide("Fe56", 1.0)
+
+    r_f = openmc.ZCylinder(r=0.41)
+    r_c = openmc.ZCylinder(r=0.475)
+    box = openmc.model.RectangularPrism(1.26, 1.26, boundary_type="reflective")
+    z0 = openmc.ZPlane(z0=-5.0, boundary_type="reflective")
+    z1 = openmc.ZPlane(z0=5.0, boundary_type="reflective")
+    c_f = openmc.Cell(fill=fuel, region=-r_f & +z0 & -z1)
+    c_c = openmc.Cell(fill=steel, region=+r_f & -r_c & +z0 & -z1)
+    c_w = openmc.Cell(fill=water, region=+r_c & -box & +z0 & -z1)
+
+    settings = openmc.Settings()
+    settings.run_mode = "eigenvalue"
+    settings.particles = 4000
+    settings.batches = 25
+    settings.inactive = 5
+    settings.seed = 406
+    settings.source = openmc.IndependentSource(
+        space=openmc.stats.Box((-0.4, -0.4, -4.0), (0.4, 0.4, 4.0)),
+        constraints={"fissionable": True},
+    )
+
+    t = openmc.Tally(name="mt_scores")
+    t.scores = ["fission", "kappa-fission", "heating-local", "absorption", "scatter"]
+
+    mats = openmc.Materials([fuel, steel, water])
+    mats.cross_sections = str(XS_XML)
+    model = openmc.Model(openmc.Geometry([c_f, c_c, c_w]), mats, settings, openmc.Tallies([t]))
+
+    c_dir, g_dir = tmp_path / "mt_cpu", tmp_path / "mt_gpu"
+    c_dir.mkdir()
+    g_dir.mkdir()
+    sp_c = Path(model.run(cwd=str(c_dir), output=False))
+    sp_g = Path(model.run(cwd=str(g_dir), gpu=True, output=False))
+
+    with h5py.File(sp_g, "r") as fh:
+        assert int(fh.attrs.get("gpu_lost_particles", -1)) == 0
+    with openmc.StatePoint(sp_c) as sc, openmc.StatePoint(sp_g) as sg:
+        z = abs(sg.keff.n - sc.keff.n) / max(np.hypot(sc.keff.s, sg.keff.s), 1e-6)
+        assert z < 3.5, f"Multi-temp ENDF/B-VIII.1 keff mismatch: CPU={sc.keff}, GPU={sg.keff} (z={z:.2f})"
+        tc, tg = sc.get_tally(name="mt_scores"), sg.get_tally(name="mt_scores")
+        for score in ["fission", "kappa-fission", "heating-local", "absorption", "scatter"]:
+            _assert_tally_close(
+                tc.get_values(scores=[score], value="mean"),
+                tc.get_values(scores=[score], value="std_dev"),
+                tg.get_values(scores=[score], value="mean"),
+                tg.get_values(scores=[score], value="std_dev"),
+                max_z=3.5,
+                label=f"endfb81_mt_{score}",
+            )
