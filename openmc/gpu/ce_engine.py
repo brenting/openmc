@@ -1191,6 +1191,9 @@ class CEGPUSimulation:
 
             if self.is_eigenvalue:
                 self._init_source(gen_id=0)
+                if output:
+                    print("  Bat./Gen.      k            Average k", flush=True)
+                    print("  =========   ========   ====================", flush=True)
 
             G = self.gen_per_batch
             for batch in range(1, self.n_batches + 1):
@@ -1223,6 +1226,16 @@ class CEGPUSimulation:
                             k_eff = k_act_sum / float(n_act_gens)
                         else:
                             k_eff = k_gen if k_gen > 0.0 else 1.0
+                        if output:
+                            if is_active and n_act_gens >= 2:
+                                k_act_cur = np.array(
+                                    k_generation[self.n_inactive * G :], dtype=np.float64
+                                )
+                                k_m = float(np.mean(k_act_cur))
+                                k_s = float(np.std(k_act_cur, ddof=1) / math.sqrt(k_act_cur.size))
+                                print(f" {batch:7d}/{gen:<2d}   {k_gen:8.5f}   {k_m:8.5f} +/- {k_s:7.5f}", flush=True)
+                            else:
+                                print(f" {batch:7d}/{gen:<2d}   {k_gen:8.5f}", flush=True)
                         ent = self._compute_shannon_entropy()
                         if ent is not None:
                             entropy_list.append(ent)
@@ -1258,24 +1271,9 @@ class CEGPUSimulation:
                 else:
                     t_inactive += dt_b
 
-                if output:
-                    if self.is_eigenvalue:
-                        if is_active and n_realizations >= 2:
-                            k_act_cur = np.array(
-                                k_generation[self.n_inactive * G :], dtype=np.float64
-                            )
-                            k_m, k_s = compute_combined_keff(
-                                n_realizations, gt_sum, gt_sum_sq,
-                                k_col_abs, k_col_tra, k_abs_tra,
-                                float(np.mean(k_act_cur)),
-                                float(np.std(k_act_cur, ddof=1) / math.sqrt(k_act_cur.size)),
-                            )
-                            print(f" {batch:5d}/{G}   {k_gen:8.5f}   {k_m:8.5f} +/- {k_s:7.5f}", flush=True)
-                        else:
-                            print(f" {batch:5d}/{G}   {k_gen:8.5f}", flush=True)
-                    else:
-                        w_info = f" (sec waves: {wave_sizes})" if wave_sizes else ""
-                        print(f" Simulating batch {batch}/{self.n_batches} ... leakage={gt[3]:.5f}{w_info}", flush=True)
+                if output and not self.is_eigenvalue:
+                    w_info = f" (sec waves: {wave_sizes})" if wave_sizes else ""
+                    print(f" Simulating batch {batch}/{self.n_batches} ... leakage={gt[3]:.5f}{w_info}", flush=True)
 
             torch.cuda.synchronize(self.device)
             t_sim = time.perf_counter() - t_sim0
