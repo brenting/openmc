@@ -283,6 +283,14 @@ class CEGPUSimulation:
 
     def _alloc_particle_pool(self, cap: int) -> None:
         dev = self.device
+        for attr in (
+            "p_rx", "p_ry", "p_rz", "p_ux", "p_uy", "p_uz",
+            "p_E", "p_wgt", "p_rng", "p_urr_seed",
+            "p_last_surf", "p_events", "p_state", "p_cell", "p_mat", "p_univ",
+            "p_sig_t", "p_sig_abs", "p_sig_fiss", "p_sig_nuf",
+        ):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
         self.p_cap = cap
         self.p_rx = torch.empty(cap, dtype=torch.float64, device=dev)
         self.p_ry = torch.empty(cap, dtype=torch.float64, device=dev)
@@ -307,6 +315,12 @@ class CEGPUSimulation:
 
     def _alloc_sec_bank(self, cap: int) -> None:
         dev = self.device
+        for attr in (
+            "sec_rx", "sec_ry", "sec_rz", "sec_ux", "sec_uy", "sec_uz",
+            "sec_E", "sec_wgt", "sec_rng", "sec_last_surf",
+        ):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
         self.sec_cap = cap
         self.sec_rx = torch.empty(cap, dtype=torch.float64, device=dev)
         self.sec_ry = torch.empty(cap, dtype=torch.float64, device=dev)
@@ -319,6 +333,26 @@ class CEGPUSimulation:
         self.sec_rng = torch.empty(cap, dtype=torch.uint64, device=dev)
         self.sec_last_surf = torch.empty(cap, dtype=torch.int32, device=dev)
         self.sec_count = torch.zeros(1, dtype=torch.int32, device=dev)
+
+    def _ensure_sec_cap(self, wave_size: int) -> None:
+        """Reset secondary bank and grow capacity if the next wave could overflow it."""
+        has_ww = bool(self.ww_ir.has_ww or self.ww_ir.generators)
+        if has_ww:
+            split_factor = max(int(self.ww_ir.max_split), 10)
+            needed = max(wave_size * split_factor, 2_097_152)
+        else:
+            needed = max(2 * wave_size, 262_144)
+
+        if needed > self.sec_cap:
+            bytes_per_entry = 76  # 9 * 8B + 1 * 4B
+            free_bytes, _ = torch.cuda.mem_get_info(self.device)
+            avail_bytes = free_bytes + self.sec_cap * bytes_per_entry
+            max_cap = max(self.sec_cap, int(avail_bytes * 0.6 // bytes_per_entry))
+            target = min(max(needed, 2 * self.sec_cap), max_cap)
+            if target > self.sec_cap:
+                self._alloc_sec_bank(target)
+                return
+        self.sec_count.zero_()
 
     def _alloc_buffers(self) -> None:
         dev = self.device
@@ -338,7 +372,9 @@ class CEGPUSimulation:
         self.work_counter = torch.zeros(1, dtype=torch.int32, device=dev)
 
         self._alloc_particle_pool(max(N, 1024))
-        self._alloc_sec_bank(max(8 * N, 262144))
+        has_ww = bool(self.ww_ir.has_ww or self.ww_ir.generators)
+        init_sec_cap = max(32 * N, 2_097_152) if has_ww else max(8 * N, 262_144)
+        self._alloc_sec_bank(init_sec_cap)
 
         # Fission bank (eigenvalue mode)
         fb_cap = max(4 * N, 4096) if self.is_eigenvalue else 16
@@ -861,14 +897,13 @@ class CEGPUSimulation:
         n_particles: int | None = None,
     ) -> tuple[int, list[int]]:
         """Execute one full batch (including secondary waves), leaving gt_batch/tallies on GPU."""
+        N = self.n_particles if n_particles is None else int(n_particles)
         self.gt_batch.zero_()
         self.fb_count.zero_()
-        self.sec_count.zero_()
+        self._ensure_sec_cap(N)
         do_tallies = score_tallies or bool(self.ww_ir.generators)
         if do_tallies:
             self.tallies_ir.reset_batch()
-
-        N = self.n_particles if n_particles is None else int(n_particles)
         if self.transport_mode == "persistent":
             # Primary wave reads directly from source bank with zero copy
             self._transport_wave_persistent(
@@ -931,11 +966,8 @@ class CEGPUSimulation:
                 self.p_events[:n_sec].zero_()
                 self.p_state[:n_sec].fill_(int(STATE_ACTIVE))
 
-            # Reset secondary bank for the next wave (grow capacity if approaching half full)
-            if n_sec > self.sec_cap // 2:
-                self._alloc_sec_bank(max(4 * n_sec, 2 * self.sec_cap))
-            else:
-                self.sec_count.zero_()
+            # Reset secondary bank for the next wave (grow capacity to absorb splitting)
+            self._ensure_sec_cap(n_sec)
 
             if self.transport_mode == "persistent":
                 self._transport_wave_persistent(
