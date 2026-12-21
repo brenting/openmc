@@ -211,7 +211,7 @@ class CEGPUSimulation:
         particles: int | None = None,
         cwd: str | Path = ".",
         transport_mode: str = "persistent",
-        block_size: int = 128,
+        block_size: int | None = None,
         blocks_per_sm: int = 4,
         max_surf_steps: int = 16,
         sort_active: bool = False,
@@ -232,7 +232,7 @@ class CEGPUSimulation:
         self.cwd = Path(cwd)
         self.cwd.mkdir(parents=True, exist_ok=True)
         self.transport_mode = mode
-        self.block_size = int(block_size)
+        self._requested_block_size = int(block_size) if block_size is not None else None
         self.blocks_per_sm = max(1, int(blocks_per_sm))
         self.max_surf_steps = int(max_surf_steps)
         self.sort_active = bool(sort_active)
@@ -289,6 +289,18 @@ class CEGPUSimulation:
             self.ww_ir: CompiledWeightWindows = compile_weight_windows(
                 model, gen_specs, self.tallies_ir, self.device
             )
+            if self._requested_block_size is None:
+                has_ww = bool(self.ww_ir.has_ww or self.ww_ir.generators)
+                eff_n = max(self.n_particles * 16, 131_072) if has_ww else self.n_particles
+                if eff_n <= self.num_sms * 256:
+                    self.block_size = 32
+                elif eff_n <= self.num_sms * 512:
+                    self.block_size = 64
+                else:
+                    self.block_size = 128
+            else:
+                self.block_size = self._requested_block_size
+            self.num_warps = max(1, min(4, self.block_size // 32))
             self.src_spec = _extract_ce_source_spec(model, self.geom_ir)
 
             self._alloc_buffers()
@@ -531,7 +543,10 @@ class CEGPUSimulation:
         ww_active_i = 1 if ww.is_active else 0
 
         self.work_counter.zero_()
-        n_blocks = min(triton.cdiv(n_cur, self.block_size), self.num_sms * self.blocks_per_sm)
+        eff_blocks_per_sm = max(
+            self.blocks_per_sm, (self.blocks_per_sm * 128) // self.block_size
+        )
+        n_blocks = min(triton.cdiv(n_cur, self.block_size), self.num_sms * eff_blocks_per_sm)
         refill_thresh = max(1, self.block_size // 2)
         keff_hl = float(k_eff) if self.is_eigenvalue else 1.0
         score_tallies_i = 1 if score_tallies else 0
@@ -558,6 +573,7 @@ class CEGPUSimulation:
             xs.mat_has_macro, xs.mat_e_start, xs.mat_e_count,
             xs.mat_log_e_min, xs.mat_inv_dlog_e, xs.mat_hash_table,
             xs.mat_urr_emin, xs.mat_urr_emax,
+            xs.mat_urr_start, xs.mat_urr_count, xs.mat_urr_nuc_idx, xs.mat_urr_density,
             xs.mat_e_grid, xs.mat_xs_total, xs.mat_xs_absorption, xs.mat_xs_fission, xs.mat_xs_nu_fission,
             xs.mat_xs_kappa_fission, xs.mat_xs_hl_901, xs.mat_xs_hl_kfiss,
             xs.mat_nuc_start, xs.mat_nuc_count, xs.mat_kT,
@@ -686,6 +702,7 @@ class CEGPUSimulation:
             HAS_LATTICE=g.has_lattice,
             HAS_TRANSLATION=g.has_translation,
             HAS_NEIGHBOR_LIST=g.has_neighbor_list,
+            num_warps=self.num_warps,
             num_stages=1,
         )
 
@@ -726,6 +743,7 @@ class CEGPUSimulation:
                 xs.mat_has_macro, xs.mat_e_start, xs.mat_e_count,
                 xs.mat_log_e_min, xs.mat_inv_dlog_e, xs.mat_hash_table,
                 xs.mat_urr_emin, xs.mat_urr_emax,
+                xs.mat_urr_start, xs.mat_urr_count, xs.mat_urr_nuc_idx, xs.mat_urr_density,
                 xs.mat_e_grid, xs.mat_xs_total, xs.mat_xs_absorption, xs.mat_xs_fission, xs.mat_xs_nu_fission,
                 xs.mat_xs_kappa_fission, xs.mat_xs_hl_901, xs.mat_xs_hl_kfiss,
                 xs.mat_nuc_start, xs.mat_nuc_count,
@@ -812,6 +830,7 @@ class CEGPUSimulation:
                 HAS_LATTICE=g.has_lattice,
                 HAS_TRANSLATION=g.has_translation,
                 HAS_NEIGHBOR_LIST=g.has_neighbor_list,
+                num_warps=self.num_warps,
                 num_stages=1,
             )
 
@@ -930,6 +949,7 @@ class CEGPUSimulation:
                     HAS_WW=ww.has_ww,
                     WW_MESH_TYPE=ww.mesh_type,
                     WW_REG_ZUNB=ww.reg_z_unbounded,
+                    num_warps=self.num_warps,
                     num_stages=1,
                 )
 

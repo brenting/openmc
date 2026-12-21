@@ -845,6 +845,10 @@ class CompiledCEXS:
     mat_hash_table: torch.Tensor    # int32 [M * N_HASH]
     mat_urr_emin: torch.Tensor      # float64 [M]
     mat_urr_emax: torch.Tensor      # float64 [M]
+    mat_urr_start: torch.Tensor     # int32 [M]
+    mat_urr_count: torch.Tensor     # int32 [M]
+    mat_urr_nuc_idx: torch.Tensor   # int32 [total_mat_urr_nucs]
+    mat_urr_density: torch.Tensor   # float64 [total_mat_urr_nucs]
     mat_e_grid: torch.Tensor        # float64 [total_mat_E]
     mat_xs_total: torch.Tensor      # float64 [total_mat_E]
     mat_xs_absorption: torch.Tensor # float64 [total_mat_E]
@@ -1442,6 +1446,10 @@ def compile_ce_xs(
     mat_hash_table = np.zeros((max(1, n_mats), N_HASH), dtype=np.int32)
     mat_urr_emin = np.full(max(1, n_mats), 1.0e30, dtype=np.float64)
     mat_urr_emax = np.full(max(1, n_mats), -1.0, dtype=np.float64)
+    mat_urr_start = np.zeros(max(1, n_mats), dtype=np.int32)
+    mat_urr_count = np.zeros(max(1, n_mats), dtype=np.int32)
+    mat_urr_nuc_idx_list: list[int] = []
+    mat_urr_dens_list: list[float] = []
     mat_e_chunks: list[np.ndarray] = []
     mat_tot_chunks: list[np.ndarray] = []
     mat_abs_chunks: list[np.ndarray] = []
@@ -1482,6 +1490,7 @@ def compile_ce_xs(
         m_items_compiled: list[tuple[int, float, int, float]] = []
         u_emin = 1.0e30
         u_emax = -1.0
+        mat_urr_start[m_idx] = len(mat_urr_nuc_idx_list)
         for nname, dens in sorted_items:
             ni = nuc_key_to_idx[(nname, nt_map[nname])]
             mat_nuc_idx_list.append(ni)
@@ -1501,7 +1510,10 @@ def compile_ce_xs(
             if ui >= 0:
                 u_emin = min(u_emin, builder.urr_e_min[ui])
                 u_emax = max(u_emax, builder.urr_e_max[ui])
+                mat_urr_nuc_idx_list.append(ni)
+                mat_urr_dens_list.append(dens)
         mat_nuc_count[m_idx] = len(mat_nuc_idx_list) - mat_nuc_start[m_idx]
+        mat_urr_count[m_idx] = len(mat_urr_nuc_idx_list) - mat_urr_start[m_idx]
         mat_is_fissionable[m_idx] = fiss_flag
         mat_urr_emin[m_idx] = u_emin
         mat_urr_emax[m_idx] = u_emax
@@ -1650,6 +1662,10 @@ def compile_ce_xs(
         mat_hash_table=_ti(mat_hash_table.ravel()),
         mat_urr_emin=_tf(mat_urr_emin, 1.0e30),
         mat_urr_emax=_tf(mat_urr_emax, -1.0),
+        mat_urr_start=_ti(mat_urr_start),
+        mat_urr_count=_ti(mat_urr_count),
+        mat_urr_nuc_idx=_ti(mat_urr_nuc_idx_list),
+        mat_urr_density=_tf(mat_urr_dens_list),
         mat_e_grid=_tf(mat_e_all),
         mat_xs_total=_tf(mat_tot_all),
         mat_xs_absorption=_tf(mat_abs_all),

@@ -42,7 +42,7 @@ class MultiCEGPUSimulation:
         particles: int | None = None,
         cwd: str | Path = ".",
         transport_mode: str = "persistent",
-        block_size: int = 128,
+        block_size: int | None = None,
         blocks_per_sm: int = 4,
         max_surf_steps: int = 16,
         sort_active: bool = False,
@@ -57,7 +57,7 @@ class MultiCEGPUSimulation:
         self.cwd = Path(cwd)
         self.cwd.mkdir(parents=True, exist_ok=True)
         self.transport_mode = transport_mode
-        self.block_size = int(block_size)
+        self.block_size = int(block_size) if block_size is not None else None
         self.blocks_per_sm = int(blocks_per_sm)
         self.max_surf_steps = int(max_surf_steps)
         self.sort_active = bool(sort_active)
@@ -519,7 +519,7 @@ class DistributedCEGPUSimulation:
         particles: int | None = None,
         cwd: str | Path = ".",
         transport_mode: str = "persistent",
-        block_size: int = 128,
+        block_size: int | None = None,
         blocks_per_sm: int = 4,
         max_surf_steps: int = 16,
         sort_active: bool = False,

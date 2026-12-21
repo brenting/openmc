@@ -1058,3 +1058,210 @@ def test_ce_multi_temperature_and_cont_sab(tmp_path):
                 max_z=3.5,
                 label=f"endfb81_mt_{score}",
             )
+
+
+def test_gpu_ce_delta_urr_macro_xs_exactness():
+    """Verify Delta-URR on unionized macro XS matches full per-nuclide XS in URR windows."""
+    import torch
+    import triton
+    import triton.language as tl
+    from openmc.gpu.ce_kernels import _ce_eval_mat_xs, _ce_eval_mat_xs_fast
+    from openmc.gpu.ce_xs_ir import compile_ce_xs
+
+    @triton.jit
+    def _compare_urr_xs_kernel(
+        n_pts, mat_idx_ptr, E_ptr, seed_ptr, keff_hl,
+        out_fast_ptr, out_slow_ptr,
+        mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
+        mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
+        mat_urr_emin_ptr, mat_urr_emax_ptr,
+        mat_urr_start_ptr, mat_urr_count_ptr, mat_urr_nuc_idx_ptr, mat_urr_dens_ptr,
+        mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
+        mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
+        mat_nuc_start_ptr, mat_nuc_count_ptr,
+        mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
+        nuc_e_start_ptr, nuc_e_count_ptr,
+        nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
+        e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+        nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
+        sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+        nuc_urr_idx_ptr,
+        urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
+        urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
+        urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
+        urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        active = pid < n_pts
+        m = tl.load(mat_idx_ptr + pid, mask=active, other=0)
+        E = tl.load(E_ptr + pid, mask=active, other=1.0e5)
+        seed = tl.load(seed_ptr + pid, mask=active, other=1).to(tl.uint64)
+        ft, fa, ff, fnf, fhl, fkf = _ce_eval_mat_xs_fast(
+            m, E, seed, active, keff_hl,
+            mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
+            mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
+            mat_urr_emin_ptr, mat_urr_emax_ptr,
+            mat_urr_start_ptr, mat_urr_count_ptr, mat_urr_nuc_idx_ptr, mat_urr_dens_ptr,
+            mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
+            mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
+            mat_nuc_start_ptr, mat_nuc_count_ptr,
+            mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
+            nuc_e_start_ptr, nuc_e_count_ptr,
+            nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
+            e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+            nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
+            sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+            nuc_urr_idx_ptr,
+            urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
+            urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
+            urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
+            urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
+            True, False, True, True, True,
+        )
+        st, _, sa, sf, snf, shl, skf = _ce_eval_mat_xs(
+            m, E, seed, active, keff_hl,
+            mat_nuc_start_ptr, mat_nuc_count_ptr,
+            mat_nuc_idx_ptr, mat_nuc_dens_ptr, mat_nuc_sab_idx_ptr, mat_nuc_sab_frac_ptr,
+            nuc_e_start_ptr, nuc_e_count_ptr,
+            nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
+            e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+            nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
+            sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+            nuc_urr_idx_ptr,
+            urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
+            urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
+            urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
+            urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
+            False, True, True, True,
+        )
+        base = pid * 6
+        tl.store(out_fast_ptr + base + 0, ft, mask=active)
+        tl.store(out_fast_ptr + base + 1, fa, mask=active)
+        tl.store(out_fast_ptr + base + 2, ff, mask=active)
+        tl.store(out_fast_ptr + base + 3, fnf, mask=active)
+        tl.store(out_fast_ptr + base + 4, fhl, mask=active)
+        tl.store(out_fast_ptr + base + 5, fkf, mask=active)
+        tl.store(out_slow_ptr + base + 0, st, mask=active)
+        tl.store(out_slow_ptr + base + 1, sa, mask=active)
+        tl.store(out_slow_ptr + base + 2, sf, mask=active)
+        tl.store(out_slow_ptr + base + 3, snf, mask=active)
+        tl.store(out_slow_ptr + base + 4, shl, mask=active)
+        tl.store(out_slow_ptr + base + 5, skf, mask=active)
+
+    fuel = openmc.Material(name="UO2", temperature=900.0)
+    fuel.set_density("g/cm3", 10.5)
+    fuel.add_nuclide("U235", 0.05)
+    fuel.add_nuclide("U238", 0.95)
+    fuel.add_nuclide("O16", 2.0)
+
+    clad = openmc.Material(name="Zirc", temperature=600.0)
+    clad.set_density("g/cm3", 6.55)
+    clad.add_element("Zr", 0.985, "wo")
+    clad.add_element("Sn", 0.015, "wo")
+
+    r0 = openmc.Sphere(r=5.0)
+    r1 = openmc.Sphere(r=10.0, boundary_type="vacuum")
+    mats = openmc.Materials([fuel, clad])
+    mats.cross_sections = str(XS_XML)
+    settings = openmc.Settings()
+    settings.particles = 100
+    settings.batches = 2
+    model = openmc.Model(
+        openmc.Geometry([openmc.Cell(fill=fuel, region=-r0), openmc.Cell(fill=clad, region=+r0 & -r1)]),
+        mats,
+        settings,
+    )
+
+    dev = torch.device("cuda:0")
+    xs = compile_ce_xs(model, dev, need_heating_local=True, need_kappa_fission=True)
+    assert xs.has_urr
+    assert all(c > 0 for c in xs.mat_urr_count.tolist())
+
+    rng = np.random.default_rng(77)
+    n_per = 256
+    m_arr = np.repeat(np.arange(xs.n_materials, dtype=np.int32), n_per)
+    e_arr = np.tile(np.geomspace(1.0e2, 5.0e6, n_per), xs.n_materials)
+    s_arr = rng.integers(1, 2**62, size=len(m_arr), dtype=np.int64)
+
+    n_pts = len(m_arr)
+    out_f = torch.empty((n_pts, 6), dtype=torch.float64, device=dev)
+    out_s = torch.empty((n_pts, 6), dtype=torch.float64, device=dev)
+    _compare_urr_xs_kernel[(triton.cdiv(n_pts, 64),)](
+        n_pts,
+        torch.as_tensor(m_arr, dtype=torch.int32, device=dev),
+        torch.as_tensor(e_arr, dtype=torch.float64, device=dev),
+        torch.as_tensor(s_arr, dtype=torch.uint64, device=dev),
+        1.02,
+        out_f,
+        out_s,
+        xs.mat_has_macro, xs.mat_e_start, xs.mat_e_count,
+        xs.mat_log_e_min, xs.mat_inv_dlog_e, xs.mat_hash_table,
+        xs.mat_urr_emin, xs.mat_urr_emax,
+        xs.mat_urr_start, xs.mat_urr_count, xs.mat_urr_nuc_idx, xs.mat_urr_density,
+        xs.mat_e_grid, xs.mat_xs_total, xs.mat_xs_absorption, xs.mat_xs_fission, xs.mat_xs_nu_fission,
+        xs.mat_xs_kappa_fission, xs.mat_xs_hl_901, xs.mat_xs_hl_kfiss,
+        xs.mat_nuc_start, xs.mat_nuc_count,
+        xs.mat_nuc_idx, xs.mat_nuc_density, xs.mat_nuc_sab_idx, xs.mat_nuc_sab_frac,
+        xs.nuc_e_start, xs.nuc_e_count,
+        xs.nuc_log_e_min, xs.nuc_inv_dlog_e, xs.nuc_hash_table,
+        xs.e_grid, xs.xs_total, xs.xs_elastic, xs.xs_absorption, xs.xs_fission, xs.xs_nu_fission,
+        xs.nuc_fiss_q, xs.xs_hl_901, xs.xs_hl_qfiss,
+        xs.sab_e_max, xs.sab_e_start, xs.sab_e_count, xs.sab_e_in, xs.sab_xs,
+        xs.nuc_urr_idx,
+        xs.urr_e_start, xs.urr_e_count, xs.urr_n_cdf, xs.urr_interp, xs.urr_mult_smooth,
+        xs.urr_e_min, xs.urr_e_max, xs.urr_tab_offset,
+        xs.urr_inel_thresh, xs.urr_inel_start, xs.urr_inel_count,
+        xs.urr_energy, xs.urr_cdf, xs.urr_el, xs.urr_fiss, xs.urr_ng, xs.urr_inel_xs,
+        BLOCK_SIZE=64,
+    )
+    torch.cuda.synchronize()
+    f_np, s_np = out_f.cpu().numpy(), out_s.cpu().numpy()
+    for k, (name, tol) in enumerate([
+        ("sig_t", 1e-12),
+        ("sig_abs", 1e-12),
+        ("sig_fiss", 1e-12),
+        ("sig_nuf", 1e-12),
+        ("sig_hl", 1e-6),
+        ("sig_kf", 1e-12),
+    ]):
+        rel = np.max(np.abs(f_np[:, k] - s_np[:, k]) / np.maximum(np.abs(s_np[:, k]), 1e-30))
+        assert rel < tol, f"Delta-URR mismatch for {name}: max_rel={rel:.3e}"
+
+
+def test_gpu_ce_adaptive_block_size(tmp_path: Path):
+    """Verify adaptive BLOCK_SIZE / num_warps selection for small vs large CE simulations."""
+    from openmc.gpu.ce_engine import CEGPUSimulation
+
+    mat = openmc.Material()
+    mat.add_nuclide("H1", 1.0)
+    mat.set_density("g/cm3", 1.0)
+    sph = openmc.Sphere(r=10.0, boundary_type="vacuum")
+    mats = openmc.Materials([mat])
+    mats.cross_sections = str(XS_XML)
+
+    src = openmc.IndependentSource(
+        space=openmc.stats.Point((0.0, 0.0, 0.0)),
+        energy=openmc.stats.Discrete([1.0e6], [1.0]),
+    )
+    s_small = openmc.Settings()
+    s_small.run_mode = "fixed source"
+    s_small.source = src
+    s_small.particles = 4000
+    s_small.batches = 2
+    model_small = openmc.Model(openmc.Geometry([openmc.Cell(fill=mat, region=-sph)]), mats, s_small)
+    sim_small = CEGPUSimulation(model_small, cwd=tmp_path)
+    assert sim_small.block_size == 32 and sim_small.num_warps == 1
+
+    sim_explicit = CEGPUSimulation(model_small, cwd=tmp_path, block_size=64)
+    assert sim_explicit.block_size == 64 and sim_explicit.num_warps == 2
+
+    s_large = openmc.Settings()
+    s_large.run_mode = "fixed source"
+    s_large.source = src
+    s_large.particles = 200_000
+    s_large.batches = 2
+    model_large = openmc.Model(openmc.Geometry([openmc.Cell(fill=mat, region=-sph)]), mats, s_large)
+    sim_large = CEGPUSimulation(model_large, cwd=tmp_path)
+    assert sim_large.block_size == 128 and sim_large.num_warps == 4
+

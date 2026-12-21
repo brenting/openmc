@@ -65,7 +65,7 @@ def run_model(
     precision: str = "float64",
     transport_mode: str = "persistent",
     steps_per_chunk: int = 32,
-    block_size: int = 128,
+    block_size: int | None = None,
     blocks_per_sm: int = 4,
     sort_active: bool = False,
     device: str = "cuda",
@@ -190,6 +190,7 @@ def run_model(
         if distributed is not None
         else (int(os.environ.get("WORLD_SIZE", "1")) > 1)
     )
+    mg_block_size = 128 if block_size is None else int(block_size)
     if use_dist:
         sim = DistributedGPUSimulation(
             model=model,
@@ -198,7 +199,7 @@ def run_model(
             precision=precision,
             transport_mode=transport_mode,
             steps_per_chunk=steps_per_chunk,
-            block_size=block_size,
+            block_size=mg_block_size,
             blocks_per_sm=blocks_per_sm,
             sort_active=sort_active,
         )
@@ -219,7 +220,7 @@ def run_model(
                 precision=precision,
                 transport_mode=transport_mode,
                 steps_per_chunk=steps_per_chunk,
-                block_size=block_size,
+                block_size=mg_block_size,
                 blocks_per_sm=blocks_per_sm,
                 sort_active=sort_active,
                 load_balance=load_balance,
@@ -236,7 +237,7 @@ def run_model(
         precision=precision,
         transport_mode=transport_mode,
         steps_per_chunk=steps_per_chunk,
-        block_size=block_size,
+        block_size=mg_block_size,
         blocks_per_sm=blocks_per_sm,
         sort_active=sort_active,
         device=target_device,

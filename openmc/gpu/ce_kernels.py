@@ -334,26 +334,13 @@ def _ce_urr_cdf_index(cdf_ptr, row_start, n_cdf, r, active):
 
 
 @triton.jit
-def _ce_eval_nuc_xs(
-    nidx, E, urr_seed, active,
+def _ce_eval_nuc_smooth_xs(
+    n_safe, E, active,
     nuc_e_start_ptr, nuc_e_count_ptr,
     nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
     e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
-    nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr, keff_hl,
-    nuc_urr_idx_ptr,
-    urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
-    urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
-    urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
-    urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-    HAS_URR: tl.constexpr,
-    HAS_KAPPA_FISSION: tl.constexpr,
-    HAS_HEATING_LOCAL: tl.constexpr,
 ):
-    """Evaluate microscopic cross sections for nuclide nidx at energy E.
-
-    Returns (xs_t, xs_el, xs_abs, xs_fiss, xs_nufiss, xs_hl, xs_kf, i_loc, f_interp).
-    """
-    n_safe = tl.where(active, nidx, 0)
+    """Evaluate smooth microscopic XS and grid interpolation state for nuclide n_safe."""
     e_start = tl.load(nuc_e_start_ptr + n_safe, mask=active, other=0)
     e_count = tl.load(nuc_e_count_ptr + n_safe, mask=active, other=2)
     last = tl.maximum(e_count - 1, 1)
@@ -411,6 +398,140 @@ def _ce_eval_nuc_xs(
     xs_abs = omf * tl.load(xs_abs_ptr + g0, mask=active, other=0.0) + f * tl.load(xs_abs_ptr + g1, mask=active, other=0.0)
     xs_fiss = omf * tl.load(xs_fiss_ptr + g0, mask=active, other=0.0) + f * tl.load(xs_fiss_ptr + g1, mask=active, other=0.0)
     xs_nuf = omf * tl.load(xs_nufiss_ptr + g0, mask=active, other=0.0) + f * tl.load(xs_nufiss_ptr + g1, mask=active, other=0.0)
+    return xs_t, xs_el, xs_abs, xs_fiss, xs_nuf, i_loc, f, g0
+
+
+@triton.jit
+def _ce_sample_urr_xs(
+    n_safe, u_safe, E, urr_seed, in_urr,
+    i_loc, f, xs_el, xs_abs, xs_fiss, xs_nuf,
+    urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
+    urr_tab_offset_ptr,
+    urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
+    urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
+):
+    """Sample URR probability-table microscopic XS (u_t, u_el, u_abs, u_fi, u_nf) for in_urr lanes."""
+    omf = 1.0 - f
+    ue_st = tl.load(urr_e_start_ptr + u_safe, mask=in_urr, other=0)
+    ue_cnt = tl.load(urr_e_count_ptr + u_safe, mask=in_urr, other=2)
+    n_cdf = tl.load(urr_n_cdf_ptr + u_safe, mask=in_urr, other=1)
+    u_interp = tl.load(urr_interp_ptr + u_safe, mask=in_urr, other=INTERP_LIN_LIN)
+    u_mult = tl.load(urr_mult_smooth_ptr + u_safe, mask=in_urr, other=0) != 0
+    t_off = tl.load(urr_tab_offset_ptr + u_safe, mask=in_urr, other=0)
+
+    i_ue = _ce_lower_bound_index(urr_energy_ptr, ue_st, ue_cnt, E, in_urr)
+    i_ue = tl.minimum(tl.maximum(i_ue, 0), tl.maximum(ue_cnt - 2, 0))
+    ue0 = tl.load(urr_energy_ptr + ue_st + i_ue, mask=in_urr, other=1.0)
+    ue1 = tl.load(urr_energy_ptr + ue_st + i_ue + 1, mask=in_urr, other=2.0)
+
+    r_urr = _ce_urr_prn(urr_seed, n_safe)
+    row0 = t_off + i_ue * n_cdf
+    row1 = t_off + (i_ue + 1) * n_cdf
+    i_low = _ce_urr_cdf_index(urr_cdf_ptr, row0, n_cdf, r_urr, in_urr)
+    i_up = _ce_urr_cdf_index(urr_cdf_ptr, row1, n_cdf, r_urr, in_urr)
+
+    idx0 = row0 + i_low
+    idx1 = row1 + i_up
+    el0 = tl.load(urr_el_ptr + idx0, mask=in_urr, other=0.0)
+    el1 = tl.load(urr_el_ptr + idx1, mask=in_urr, other=0.0)
+    fi0 = tl.load(urr_fiss_ptr + idx0, mask=in_urr, other=0.0)
+    fi1 = tl.load(urr_fiss_ptr + idx1, mask=in_urr, other=0.0)
+    ng0 = tl.load(urr_ng_ptr + idx0, mask=in_urr, other=0.0)
+    ng1 = tl.load(urr_ng_ptr + idx1, mask=in_urr, other=0.0)
+
+    is_loglog = u_interp == INTERP_LOG_LOG
+    f_lin = (E - ue0) / tl.where(ue1 > ue0, ue1 - ue0, 1.0)
+    ue0_pos = tl.maximum(ue0, 1.0e-300)
+    f_log = tl.math.log(tl.maximum(E / ue0_pos, 1.0e-300)) / tl.where(
+        ue1 > ue0, tl.math.log(tl.maximum(ue1 / ue0_pos, 1.0e-300)), 1.0
+    )
+    fu = tl.where(is_loglog, f_log, f_lin)
+    omfu = 1.0 - fu
+
+    u_el_lin = omfu * el0 + fu * el1
+    u_fi_lin = omfu * fi0 + fu * fi1
+    u_ng_lin = omfu * ng0 + fu * ng1
+
+    u_el_log = tl.where(
+        (el0 > 0.0) & (el1 > 0.0),
+        tl.math.exp(omfu * tl.math.log(tl.maximum(el0, 1.0e-300)) + fu * tl.math.log(tl.maximum(el1, 1.0e-300))),
+        0.0,
+    )
+    u_fi_log = tl.where(
+        (fi0 > 0.0) & (fi1 > 0.0),
+        tl.math.exp(omfu * tl.math.log(tl.maximum(fi0, 1.0e-300)) + fu * tl.math.log(tl.maximum(fi1, 1.0e-300))),
+        0.0,
+    )
+    u_ng_log = tl.where(
+        (ng0 > 0.0) & (ng1 > 0.0),
+        tl.math.exp(omfu * tl.math.log(tl.maximum(ng0, 1.0e-300)) + fu * tl.math.log(tl.maximum(ng1, 1.0e-300))),
+        0.0,
+    )
+
+    u_el = tl.where(is_loglog, u_el_log, u_el_lin)
+    u_fi = tl.where(is_loglog, u_fi_log, u_fi_lin)
+    u_ng = tl.where(is_loglog, u_ng_log, u_ng_lin)
+
+    # Inelastic competition reaction (matches src/nuclide.cpp:951-963)
+    u_inel = tl.zeros_like(E)
+    ui_thr = tl.load(urr_inel_thresh_ptr + u_safe, mask=in_urr, other=-1)
+    has_ui = in_urr & (ui_thr >= 0) & (i_loc >= ui_thr)
+    if tl.sum(has_ui.to(tl.int32), axis=0) > 0:
+        ui_st = tl.load(urr_inel_start_ptr + u_safe, mask=has_ui, other=0)
+        ui_cnt = tl.load(urr_inel_count_ptr + u_safe, mask=has_ui, other=1)
+        m0_u = has_ui & (i_loc - ui_thr < ui_cnt)
+        m1_u = has_ui & (i_loc + 1 - ui_thr < ui_cnt)
+        l0_u = tl.minimum(tl.maximum(i_loc - ui_thr, 0), tl.maximum(ui_cnt - 1, 0))
+        l1_u = tl.minimum(tl.maximum(i_loc + 1 - ui_thr, 0), tl.maximum(ui_cnt - 1, 0))
+        v0_u = tl.load(urr_inel_xs_ptr + ui_st + l0_u, mask=m0_u, other=0.0)
+        v1_u = tl.load(urr_inel_xs_ptr + ui_st + l1_u, mask=m1_u, other=0.0)
+        u_inel = tl.where(has_ui, omf * v0_u + f * v1_u, 0.0)
+
+    # Multiply by smooth XS if multiply_smooth == 1 (matches src/nuclide.cpp:966-971)
+    u_el = tl.where(u_mult, u_el * xs_el, u_el)
+    u_ng = tl.where(u_mult, u_ng * tl.maximum(xs_abs - xs_fiss, 0.0), u_ng)
+    u_fi = tl.where(u_mult, u_fi * xs_fiss, u_fi)
+
+    u_el = tl.maximum(u_el, 0.0)
+    u_fi = tl.maximum(u_fi, 0.0)
+    u_ng = tl.maximum(u_ng, 0.0)
+
+    nu_ratio = tl.where(xs_fiss > 0.0, xs_nuf / tl.where(xs_fiss > 0.0, xs_fiss, 1.0), 0.0)
+    u_nf = nu_ratio * u_fi
+    u_abs = u_ng + u_fi
+    u_t = u_el + u_inel + u_abs
+    return u_t, u_el, u_abs, u_fi, u_nf
+
+
+@triton.jit
+def _ce_eval_nuc_xs(
+    nidx, E, urr_seed, active,
+    nuc_e_start_ptr, nuc_e_count_ptr,
+    nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
+    e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+    nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr, keff_hl,
+    nuc_urr_idx_ptr,
+    urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
+    urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
+    urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
+    urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
+    HAS_URR: tl.constexpr,
+    HAS_KAPPA_FISSION: tl.constexpr,
+    HAS_HEATING_LOCAL: tl.constexpr,
+):
+    """Evaluate microscopic cross sections for nuclide nidx at energy E.
+
+    Returns (xs_t, xs_el, xs_abs, xs_fiss, xs_nufiss, xs_hl, xs_kf, i_loc, f_interp).
+    """
+    n_safe = tl.where(active, nidx, 0)
+    xs_t, xs_el, xs_abs, xs_fiss, xs_nuf, i_loc, f, g0 = _ce_eval_nuc_smooth_xs(
+        n_safe, E, active,
+        nuc_e_start_ptr, nuc_e_count_ptr,
+        nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
+        e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+    )
+    g1 = g0 + 1
+    omf = 1.0 - f
 
     if HAS_URR:
         u_idx = tl.load(nuc_urr_idx_ptr + n_safe, mask=active, other=-1)
@@ -421,97 +542,18 @@ def _ce_eval_nuc_xs(
             u_emax = tl.load(urr_e_max_ptr + u_safe, mask=has_u, other=0.0)
             in_urr = has_u & (E > u_emin) & (E < u_emax)
             if tl.sum(in_urr.to(tl.int32), axis=0) > 0:
-                ue_st = tl.load(urr_e_start_ptr + u_safe, mask=in_urr, other=0)
-                ue_cnt = tl.load(urr_e_count_ptr + u_safe, mask=in_urr, other=2)
-                n_cdf = tl.load(urr_n_cdf_ptr + u_safe, mask=in_urr, other=1)
-                u_interp = tl.load(urr_interp_ptr + u_safe, mask=in_urr, other=INTERP_LIN_LIN)
-                u_mult = tl.load(urr_mult_smooth_ptr + u_safe, mask=in_urr, other=0) != 0
-                t_off = tl.load(urr_tab_offset_ptr + u_safe, mask=in_urr, other=0)
-
-                i_ue = _ce_lower_bound_index(urr_energy_ptr, ue_st, ue_cnt, E, in_urr)
-                i_ue = tl.minimum(tl.maximum(i_ue, 0), tl.maximum(ue_cnt - 2, 0))
-                ue0 = tl.load(urr_energy_ptr + ue_st + i_ue, mask=in_urr, other=1.0)
-                ue1 = tl.load(urr_energy_ptr + ue_st + i_ue + 1, mask=in_urr, other=2.0)
-
-                r_urr = _ce_urr_prn(urr_seed, n_safe)
-                row0 = t_off + i_ue * n_cdf
-                row1 = t_off + (i_ue + 1) * n_cdf
-                i_low = _ce_urr_cdf_index(urr_cdf_ptr, row0, n_cdf, r_urr, in_urr)
-                i_up = _ce_urr_cdf_index(urr_cdf_ptr, row1, n_cdf, r_urr, in_urr)
-
-                idx0 = row0 + i_low
-                idx1 = row1 + i_up
-                el0 = tl.load(urr_el_ptr + idx0, mask=in_urr, other=0.0)
-                el1 = tl.load(urr_el_ptr + idx1, mask=in_urr, other=0.0)
-                fi0 = tl.load(urr_fiss_ptr + idx0, mask=in_urr, other=0.0)
-                fi1 = tl.load(urr_fiss_ptr + idx1, mask=in_urr, other=0.0)
-                ng0 = tl.load(urr_ng_ptr + idx0, mask=in_urr, other=0.0)
-                ng1 = tl.load(urr_ng_ptr + idx1, mask=in_urr, other=0.0)
-
-                is_loglog = u_interp == INTERP_LOG_LOG
-                f_lin = (E - ue0) / tl.where(ue1 > ue0, ue1 - ue0, 1.0)
-                ue0_pos = tl.maximum(ue0, 1.0e-300)
-                f_log = tl.math.log(tl.maximum(E / ue0_pos, 1.0e-300)) / tl.where(
-                    ue1 > ue0, tl.math.log(tl.maximum(ue1 / ue0_pos, 1.0e-300)), 1.0
+                u_t, u_el, u_abs, u_fi, u_nf = _ce_sample_urr_xs(
+                    n_safe, u_safe, E, urr_seed, in_urr,
+                    i_loc, f, xs_el, xs_abs, xs_fiss, xs_nuf,
+                    urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
+                    urr_tab_offset_ptr,
+                    urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
+                    urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
                 )
-                fu = tl.where(is_loglog, f_log, f_lin)
-                omfu = 1.0 - fu
-
-                u_el_lin = omfu * el0 + fu * el1
-                u_fi_lin = omfu * fi0 + fu * fi1
-                u_ng_lin = omfu * ng0 + fu * ng1
-
-                u_el_log = tl.where(
-                    (el0 > 0.0) & (el1 > 0.0),
-                    tl.math.exp(omfu * tl.math.log(tl.maximum(el0, 1.0e-300)) + fu * tl.math.log(tl.maximum(el1, 1.0e-300))),
-                    0.0,
-                )
-                u_fi_log = tl.where(
-                    (fi0 > 0.0) & (fi1 > 0.0),
-                    tl.math.exp(omfu * tl.math.log(tl.maximum(fi0, 1.0e-300)) + fu * tl.math.log(tl.maximum(fi1, 1.0e-300))),
-                    0.0,
-                )
-                u_ng_log = tl.where(
-                    (ng0 > 0.0) & (ng1 > 0.0),
-                    tl.math.exp(omfu * tl.math.log(tl.maximum(ng0, 1.0e-300)) + fu * tl.math.log(tl.maximum(ng1, 1.0e-300))),
-                    0.0,
-                )
-
-                u_el = tl.where(is_loglog, u_el_log, u_el_lin)
-                u_fi = tl.where(is_loglog, u_fi_log, u_fi_lin)
-                u_ng = tl.where(is_loglog, u_ng_log, u_ng_lin)
-
-                # Inelastic competition reaction (matches src/nuclide.cpp:951-963)
-                u_inel = tl.zeros_like(E)
-                ui_thr = tl.load(urr_inel_thresh_ptr + u_safe, mask=in_urr, other=-1)
-                has_ui = in_urr & (ui_thr >= 0) & (i_loc >= ui_thr)
-                if tl.sum(has_ui.to(tl.int32), axis=0) > 0:
-                    ui_st = tl.load(urr_inel_start_ptr + u_safe, mask=has_ui, other=0)
-                    ui_cnt = tl.load(urr_inel_count_ptr + u_safe, mask=has_ui, other=1)
-                    m0_u = has_ui & (i_loc - ui_thr < ui_cnt)
-                    m1_u = has_ui & (i_loc + 1 - ui_thr < ui_cnt)
-                    l0_u = tl.minimum(tl.maximum(i_loc - ui_thr, 0), tl.maximum(ui_cnt - 1, 0))
-                    l1_u = tl.minimum(tl.maximum(i_loc + 1 - ui_thr, 0), tl.maximum(ui_cnt - 1, 0))
-                    v0_u = tl.load(urr_inel_xs_ptr + ui_st + l0_u, mask=m0_u, other=0.0)
-                    v1_u = tl.load(urr_inel_xs_ptr + ui_st + l1_u, mask=m1_u, other=0.0)
-                    u_inel = tl.where(has_ui, omf * v0_u + f * v1_u, 0.0)
-
-                # Multiply by smooth XS if multiply_smooth == 1 (matches src/nuclide.cpp:966-971)
-                u_el = tl.where(u_mult, u_el * xs_el, u_el)
-                u_ng = tl.where(u_mult, u_ng * tl.maximum(xs_abs - xs_fiss, 0.0), u_ng)
-                u_fi = tl.where(u_mult, u_fi * xs_fiss, u_fi)
-
-                u_el = tl.maximum(u_el, 0.0)
-                u_fi = tl.maximum(u_fi, 0.0)
-                u_ng = tl.maximum(u_ng, 0.0)
-
-                nu_ratio = tl.where(xs_fiss > 0.0, xs_nuf / tl.where(xs_fiss > 0.0, xs_fiss, 1.0), 0.0)
-                u_nf = nu_ratio * u_fi
-
                 xs_el = tl.where(in_urr, u_el, xs_el)
                 xs_fiss = tl.where(in_urr, u_fi, xs_fiss)
-                xs_abs = tl.where(in_urr, u_ng + u_fi, xs_abs)
-                xs_t = tl.where(in_urr, u_el + u_inel + u_ng + u_fi, xs_t)
+                xs_abs = tl.where(in_urr, u_abs, xs_abs)
+                xs_t = tl.where(in_urr, u_t, xs_t)
                 xs_nuf = tl.where(in_urr, u_nf, xs_nuf)
 
     xs_kf = tl.zeros_like(E)
@@ -620,6 +662,7 @@ def _ce_eval_mat_xs_fast(
     mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
     mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
     mat_urr_emin_ptr, mat_urr_emax_ptr,
+    mat_urr_start_ptr, mat_urr_count_ptr, mat_urr_nuc_idx_ptr, mat_urr_dens_ptr,
     mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
     mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
     mat_nuc_start_ptr, mat_nuc_count_ptr,
@@ -640,7 +683,7 @@ def _ce_eval_mat_xs_fast(
     HAS_KAPPA_FISSION: tl.constexpr,
     HAS_HEATING_LOCAL: tl.constexpr,
 ):
-    """Evaluate macroscopic XS using 1-lookup unionized table with URR-window fallback."""
+    """Evaluate macroscopic XS via 1-lookup unionized table + exact Delta-URR correction."""
     valid = active & (mat_idx >= 0)
     sig_t = tl.zeros_like(E)
     sig_abs = tl.zeros_like(E)
@@ -651,15 +694,7 @@ def _ce_eval_mat_xs_fast(
 
     if HAS_MAT_MACRO:
         m_safe = tl.where(valid, mat_idx, 0)
-        m_has = valid & (tl.load(mat_has_macro_ptr + m_safe, mask=valid, other=0) != 0)
-        if HAS_URR:
-            u_emin = tl.load(mat_urr_emin_ptr + m_safe, mask=m_has, other=1.0e30)
-            u_emax = tl.load(mat_urr_emax_ptr + m_safe, mask=m_has, other=-1.0)
-            in_urr_win = m_has & (E > u_emin) & (E < u_emax)
-        else:
-            in_urr_win = tl.zeros(E.shape, dtype=tl.int1)
-
-        use_fast = m_has & (~in_urr_win)
+        use_fast = valid & (tl.load(mat_has_macro_ptr + m_safe, mask=valid, other=0) != 0)
         if tl.sum(use_fast.to(tl.int32), axis=0) > 0:
             mf_safe = tl.where(use_fast, mat_idx, 0)
             e_start = tl.load(mat_e_start_ptr + mf_safe, mask=use_fast, other=0)
@@ -726,6 +761,65 @@ def _ce_eval_mat_xs_fast(
                 hl901_f = omf * tl.load(mat_xs_hl_901_ptr + g0, mask=use_fast, other=0.0) + f * tl.load(mat_xs_hl_901_ptr + g1, mask=use_fast, other=0.0)
                 hlkf_f = omf * tl.load(mat_xs_hl_kfiss_ptr + g0, mask=use_fast, other=0.0) + f * tl.load(mat_xs_hl_kfiss_ptr + g1, mask=use_fast, other=0.0)
                 sig_hl = tl.where(use_fast, keff_hl * hl901_f + (1.0 - keff_hl) * hlkf_f, sig_hl)
+
+            # Exact Delta-URR: adjust only the URR nuclides whose individual [emin, emax] contains E
+            if HAS_URR:
+                u_emin = tl.load(mat_urr_emin_ptr + mf_safe, mask=use_fast, other=1.0e30)
+                u_emax = tl.load(mat_urr_emax_ptr + mf_safe, mask=use_fast, other=-1.0)
+                in_urr_win = use_fast & (E > u_emin) & (E < u_emax)
+                if tl.sum(in_urr_win.to(tl.int32), axis=0) > 0:
+                    mu_start = tl.load(mat_urr_start_ptr + mf_safe, mask=in_urr_win, other=0)
+                    mu_count = tl.load(mat_urr_count_ptr + mf_safe, mask=in_urr_win, other=0)
+                    uj = tl.zeros(E.shape, dtype=tl.int32)
+                    ulm = in_urr_win & (uj < mu_count)
+                    while tl.sum(ulm.to(tl.int32), axis=0) > 0:
+                        uslot = mu_start + uj
+                        nidx_u = tl.load(mat_urr_nuc_idx_ptr + uslot, mask=ulm, other=0)
+                        n_safe_u = tl.where(ulm, nidx_u, 0)
+                        u_idx = tl.load(nuc_urr_idx_ptr + n_safe_u, mask=ulm, other=-1)
+                        u_safe = tl.where(ulm & (u_idx >= 0), u_idx, 0)
+                        nu_emin = tl.load(urr_e_min_ptr + u_safe, mask=ulm, other=1.0e30)
+                        nu_emax = tl.load(urr_e_max_ptr + u_safe, mask=ulm, other=-1.0)
+                        hit_u = ulm & (u_idx >= 0) & (E > nu_emin) & (E < nu_emax)
+                        if tl.sum(hit_u.to(tl.int32), axis=0) > 0:
+                            dens_u = tl.load(mat_urr_dens_ptr + uslot, mask=hit_u, other=0.0)
+                            xs_t_sm, xs_el_sm, xs_abs_sm, xs_fiss_sm, xs_nuf_sm, il_u, f_u, g0_u = _ce_eval_nuc_smooth_xs(
+                                n_safe_u, E, hit_u,
+                                nuc_e_start_ptr, nuc_e_count_ptr,
+                                nuc_log_e_min_ptr, nuc_inv_dlog_e_ptr, nuc_hash_table_ptr,
+                                e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
+                            )
+                            u_t, _, u_abs, u_fi, u_nf = _ce_sample_urr_xs(
+                                n_safe_u, u_safe, E, urr_seed, hit_u,
+                                il_u, f_u, xs_el_sm, xs_abs_sm, xs_fiss_sm, xs_nuf_sm,
+                                urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
+                                urr_tab_offset_ptr,
+                                urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
+                                urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
+                            )
+                            d_fiss = u_fi - xs_fiss_sm
+                            sig_t = tl.where(hit_u, sig_t + dens_u * (u_t - xs_t_sm), sig_t)
+                            sig_abs = tl.where(hit_u, sig_abs + dens_u * (u_abs - xs_abs_sm), sig_abs)
+                            sig_fiss = tl.where(hit_u, sig_fiss + dens_u * d_fiss, sig_fiss)
+                            sig_nuf = tl.where(hit_u, sig_nuf + dens_u * (u_nf - xs_nuf_sm), sig_nuf)
+                            if HAS_KAPPA_FISSION:
+                                fq_u = tl.load(nuc_fiss_q_ptr + n_safe_u, mask=hit_u, other=0.0)
+                                sig_kf = tl.where(hit_u, sig_kf + dens_u * fq_u * d_fiss, sig_kf)
+                            if HAS_HEATING_LOCAL:
+                                omf_u = 1.0 - f_u
+                                hl_q_u = (
+                                    omf_u * tl.load(xs_hl_qfiss_ptr + g0_u, mask=hit_u, other=0.0)
+                                    + f_u * tl.load(xs_hl_qfiss_ptr + g0_u + 1, mask=hit_u, other=0.0)
+                                )
+                                sig_hl = tl.where(
+                                    hit_u, sig_hl + dens_u * (1.0 - keff_hl) * hl_q_u * d_fiss, sig_hl
+                                )
+                        uj = uj + 1
+                        ulm = in_urr_win & (uj < mu_count)
+                    sig_t = tl.where(in_urr_win, tl.maximum(sig_t, 0.0), sig_t)
+                    sig_abs = tl.where(in_urr_win, tl.maximum(sig_abs, 0.0), sig_abs)
+                    sig_fiss = tl.where(in_urr_win, tl.maximum(sig_fiss, 0.0), sig_fiss)
+                    sig_nuf = tl.where(in_urr_win, tl.maximum(sig_nuf, 0.0), sig_nuf)
 
         use_slow = valid & (~use_fast)
         if tl.sum(use_slow.to(tl.int32), axis=0) > 0:
@@ -2727,6 +2821,7 @@ def ce_advance_kernel(
     mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
     mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
     mat_urr_emin_ptr, mat_urr_emax_ptr,
+    mat_urr_start_ptr, mat_urr_count_ptr, mat_urr_nuc_idx_ptr, mat_urr_dens_ptr,
     mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
     mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
     mat_nuc_start_ptr, mat_nuc_count_ptr,
@@ -2908,6 +3003,7 @@ def ce_advance_kernel(
                 mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
                 mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
                 mat_urr_emin_ptr, mat_urr_emax_ptr,
+                mat_urr_start_ptr, mat_urr_count_ptr, mat_urr_nuc_idx_ptr, mat_urr_dens_ptr,
                 mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
                 mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
                 mat_nuc_start_ptr, mat_nuc_count_ptr,
@@ -4143,6 +4239,7 @@ def ce_transport_persistent_kernel(
     mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
     mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
     mat_urr_emin_ptr, mat_urr_emax_ptr,
+    mat_urr_start_ptr, mat_urr_count_ptr, mat_urr_nuc_idx_ptr, mat_urr_dens_ptr,
     mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
     mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
     # CE Nuclear Data
@@ -4359,6 +4456,7 @@ def ce_transport_persistent_kernel(
                 mat_has_macro_ptr, mat_e_start_ptr, mat_e_count_ptr,
                 mat_log_e_min_ptr, mat_inv_dlog_e_ptr, mat_hash_table_ptr,
                 mat_urr_emin_ptr, mat_urr_emax_ptr,
+                mat_urr_start_ptr, mat_urr_count_ptr, mat_urr_nuc_idx_ptr, mat_urr_dens_ptr,
                 mat_e_grid_ptr, mat_xs_tot_ptr, mat_xs_abs_ptr, mat_xs_fiss_ptr, mat_xs_nufiss_ptr,
                 mat_xs_kf_ptr, mat_xs_hl_901_ptr, mat_xs_hl_kfiss_ptr,
                 mat_nuc_start_ptr, mat_nuc_count_ptr,
