@@ -1085,6 +1085,8 @@ def test_gpu_ce_delta_urr_macro_xs_exactness():
         e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
         nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
         sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+        sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+        sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
         nuc_urr_idx_ptr,
         urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
         urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
@@ -1112,12 +1114,14 @@ def test_gpu_ce_delta_urr_macro_xs_exactness():
             e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
             nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
             sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+            sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+            sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
             nuc_urr_idx_ptr,
             urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
             urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
             urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
             urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-            True, False, True, True, True,
+            True, False, False, True, True, True,
         )
         st, _, sa, sf, snf, shl, skf = _ce_eval_mat_xs(
             m, E, seed, active, keff_hl,
@@ -1128,12 +1132,14 @@ def test_gpu_ce_delta_urr_macro_xs_exactness():
             e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
             nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
             sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+            sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+            sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
             nuc_urr_idx_ptr,
             urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
             urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
             urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
             urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-            False, True, True, True,
+            False, False, True, True, True,
         )
         base = pid * 6
         tl.store(out_fast_ptr + base + 0, ft, mask=active)
@@ -1208,6 +1214,8 @@ def test_gpu_ce_delta_urr_macro_xs_exactness():
         xs.e_grid, xs.xs_total, xs.xs_elastic, xs.xs_absorption, xs.xs_fission, xs.xs_nu_fission,
         xs.nuc_fiss_q, xs.xs_hl_901, xs.xs_hl_qfiss,
         xs.sab_e_max, xs.sab_e_start, xs.sab_e_count, xs.sab_e_in, xs.sab_xs,
+        xs.sab_el_type, xs.sab_el_start, xs.sab_el_count,
+        xs.sab_el_bound, xs.sab_el_dw, xs.sab_el_e, xs.sab_el_s,
         xs.nuc_urr_idx,
         xs.urr_e_start, xs.urr_e_count, xs.urr_n_cdf, xs.urr_interp, xs.urr_mult_smooth,
         xs.urr_e_min, xs.urr_e_max, xs.urr_tab_offset,
@@ -1264,4 +1272,177 @@ def test_gpu_ce_adaptive_block_size(tmp_path: Path):
     model_large = openmc.Model(openmc.Geometry([openmc.Cell(fill=mat, region=-sph)]), mats, s_large)
     sim_large = CEGPUSimulation(model_large, cwd=tmp_path)
     assert sim_large.block_size == 128 and sim_large.num_warps == 4
+
+
+def test_ce_sab_coherent_elastic_graphite_and_be(tmp_path: Path):
+    """Verify coherent elastic S(a,b) (c_Graphite and c_Be) matches CPU OpenMC."""
+    import h5py
+
+    # 1) Thermal graphite-moderated HEU sphere (c_Graphite)
+    fuel_g = openmc.Material(name="HEU_Graphite")
+    fuel_g.set_density("g/cm3", 1.75)
+    fuel_g.add_nuclide("U235", 0.002)
+    fuel_g.add_nuclide(CARBON_NUC, 0.998)
+    fuel_g.add_s_alpha_beta("c_Graphite")
+    sph_g = openmc.Sphere(r=45.0, boundary_type="vacuum")
+    s_g = openmc.Settings()
+    s_g.run_mode = "eigenvalue"
+    s_g.particles = 4000
+    s_g.batches = 50
+    s_g.inactive = 15
+    s_g.seed = 701
+    s_g.source = openmc.IndependentSource(
+        space=openmc.stats.Box((-20.0, -20.0, -20.0), (20.0, 20.0, 20.0)),
+        constraints={"fissionable": True},
+    )
+    mats_g = openmc.Materials([fuel_g])
+    mats_g.cross_sections = str(XS_XML)
+    model_g = openmc.Model(openmc.Geometry([openmc.Cell(fill=fuel_g, region=-sph_g)]), mats_g, s_g)
+
+    cg, gg = tmp_path / "gr_cpu", tmp_path / "gr_gpu"
+    cg.mkdir(); gg.mkdir()
+    sp_cg = Path(model_g.run(cwd=str(cg), output=False))
+    sp_gg = Path(model_g.run(cwd=str(gg), gpu=True, gpu_options={"transport_mode": "event", "block_size": 64, "specialize_kernel": False}, output=False))
+    with h5py.File(sp_gg, "r") as fh:
+        assert int(fh.attrs.get("gpu_lost_particles", -1)) == 0
+    with openmc.StatePoint(sp_cg) as sc, openmc.StatePoint(sp_gg) as sg:
+        z = abs(sg.keff.n - sc.keff.n) / max(np.hypot(sc.keff.s, sg.keff.s), 1e-6)
+        assert z < 3.5, f"c_Graphite mismatch: CPU={sc.keff}, GPU={sg.keff} (z={z:.2f})"
+
+    # 2) Be-reflected HEU sphere (c_Be)
+    heu = openmc.Material(name="HEU")
+    heu.set_density("g/cm3", 18.7)
+    heu.add_nuclide("U235", 0.93, "wo")
+    heu.add_nuclide("U238", 0.07, "wo")
+    be = openmc.Material(name="Be")
+    be.set_density("g/cm3", 1.85)
+    be.add_nuclide("Be9", 1.0)
+    be.add_s_alpha_beta("c_Be")
+    r_core = openmc.Sphere(r=6.5)
+    r_refl = openmc.Sphere(r=18.5, boundary_type="vacuum")
+    s_b = openmc.Settings()
+    s_b.run_mode = "eigenvalue"
+    s_b.particles = 4000
+    s_b.batches = 50
+    s_b.inactive = 15
+    s_b.seed = 702
+    s_b.source = openmc.IndependentSource(
+        space=openmc.stats.Box((-4.0, -4.0, -4.0), (4.0, 4.0, 4.0)),
+        constraints={"fissionable": True},
+    )
+    mats_b = openmc.Materials([heu, be])
+    mats_b.cross_sections = str(XS_XML)
+    model_b = openmc.Model(
+        openmc.Geometry([openmc.Cell(fill=heu, region=-r_core), openmc.Cell(fill=be, region=+r_core & -r_refl)]),
+        mats_b,
+        s_b,
+    )
+    cb, gb = tmp_path / "be_cpu", tmp_path / "be_gpu"
+    cb.mkdir(); gb.mkdir()
+    sp_cb = Path(model_b.run(cwd=str(cb), output=False))
+    sp_gb = Path(model_b.run(cwd=str(gb), gpu=True, gpu_options={"transport_mode": "event", "block_size": 64, "specialize_kernel": False}, output=False))
+    with h5py.File(sp_gb, "r") as fh:
+        assert int(fh.attrs.get("gpu_lost_particles", -1)) == 0
+    with openmc.StatePoint(sp_cb) as sc, openmc.StatePoint(sp_gb) as sg:
+        z = abs(sg.keff.n - sc.keff.n) / max(np.hypot(sc.keff.s, sg.keff.s), 1e-6)
+        assert z < 3.5, f"c_Be mismatch: CPU={sc.keff}, GPU={sg.keff} (z={z:.2f})"
+
+
+def test_ce_sab_incoherent_elastic_ch2(tmp_path: Path):
+    """Verify incoherent elastic S(a,b) (c_H_in_CH2) matches CPU OpenMC."""
+    import h5py
+
+    ch2_u = openmc.Material(name="HEU_CH2")
+    ch2_u.set_density("g/cm3", 1.05)
+    ch2_u.add_nuclide("U235", 0.004)
+    ch2_u.add_nuclide("H1", 2.0)
+    ch2_u.add_nuclide(CARBON_NUC, 1.0)
+    ch2_u.add_s_alpha_beta("c_H_in_CH2")
+    sph = openmc.Sphere(r=20.0, boundary_type="vacuum")
+    s = openmc.Settings()
+    s.run_mode = "eigenvalue"
+    s.particles = 4000
+    s.batches = 50
+    s.inactive = 15
+    s.seed = 703
+    s.source = openmc.IndependentSource(
+        space=openmc.stats.Box((-10.0, -10.0, -10.0), (10.0, 10.0, 10.0)),
+        constraints={"fissionable": True},
+    )
+    mats = openmc.Materials([ch2_u])
+    mats.cross_sections = str(XS_XML)
+    model = openmc.Model(openmc.Geometry([openmc.Cell(fill=ch2_u, region=-sph)]), mats, s)
+
+    cc, gc_dir = tmp_path / "ch2_cpu", tmp_path / "ch2_gpu"
+    cc.mkdir(); gc_dir.mkdir()
+    sp_c = Path(model.run(cwd=str(cc), output=False))
+    sp_g = Path(model.run(cwd=str(gc_dir), gpu=True, gpu_options={"transport_mode": "event", "block_size": 64, "specialize_kernel": False}, output=False))
+    with h5py.File(sp_g, "r") as fh:
+        assert int(fh.attrs.get("gpu_lost_particles", -1)) == 0
+    with openmc.StatePoint(sp_c) as sc, openmc.StatePoint(sp_g) as sg:
+        z = abs(sg.keff.n - sc.keff.n) / max(np.hypot(sc.keff.s, sg.keff.s), 1e-6)
+        assert z < 3.5, f"c_H_in_CH2 mismatch: CPU={sc.keff}, GPU={sg.keff} (z={z:.2f})"
+
+
+def test_ce_keff_trigger_and_generic_kernel(tmp_path: Path):
+    """Verify keff_trigger early stop and generic kernel reuse across distinct geometries."""
+    import time
+
+    heu = openmc.Material(name="HEU")
+    heu.set_density("g/cm3", 18.74)
+    heu.add_nuclide("U235", 0.94, "wo")
+    heu.add_nuclide("U238", 0.06, "wo")
+    mats = openmc.Materials([heu])
+    mats.cross_sections = str(XS_XML)
+
+    # Geometry 1: sphere with keff_trigger
+    sph = openmc.Sphere(r=8.74, boundary_type="vacuum")
+    s1 = openmc.Settings()
+    s1.run_mode = "eigenvalue"
+    s1.particles = 4000
+    s1.batches = 25
+    s1.inactive = 10
+    s1.seed = 704
+    s1.trigger_active = True
+    s1.trigger_max_batches = 200
+    s1.keff_trigger = {"type": "std_dev", "threshold": 0.003}
+    s1.source = openmc.IndependentSource(
+        space=openmc.stats.Box((-4.0, -4.0, -4.0), (4.0, 4.0, 4.0)),
+        constraints={"fissionable": True},
+    )
+    m1 = openmc.Model(openmc.Geometry([openmc.Cell(fill=heu, region=-sph)]), mats, s1)
+    d1 = tmp_path / "trig_sph"
+    d1.mkdir()
+    sp1 = Path(m1.run(cwd=str(d1), gpu=True, gpu_options={"transport_mode": "event", "block_size": 64, "specialize_kernel": False}, output=False))
+    with openmc.StatePoint(sp1) as sp:
+        assert 25 <= sp.current_batch < 200
+        assert sp.keff.s <= 0.003
+
+    # Geometry 2: cylinder + z-planes reusing the exact same generic kernel
+    cyl = openmc.ZCylinder(r=7.8, boundary_type="vacuum")
+    z0 = openmc.ZPlane(z0=-7.8, boundary_type="vacuum")
+    z1 = openmc.ZPlane(z0=7.8, boundary_type="vacuum")
+    s2 = openmc.Settings()
+    s2.run_mode = "eigenvalue"
+    s2.particles = 4000
+    s2.batches = 25
+    s2.inactive = 10
+    s2.seed = 705
+    s2.source = openmc.IndependentSource(
+        space=openmc.stats.Box((-4.0, -4.0, -4.0), (4.0, 4.0, 4.0)),
+        constraints={"fissionable": True},
+    )
+    m2 = openmc.Model(openmc.Geometry([openmc.Cell(fill=heu, region=-cyl & +z0 & -z1)]), mats, s2)
+    d2_gen = tmp_path / "cyl_gen"
+    d2_cpu = tmp_path / "cyl_cpu"
+    d2_gen.mkdir(); d2_cpu.mkdir()
+    t0 = time.perf_counter()
+    sp2_g = Path(m2.run(cwd=str(d2_gen), gpu=True, gpu_options={"transport_mode": "event", "block_size": 64, "specialize_kernel": False}, output=False))
+    dt_reuse = time.perf_counter() - t0
+    sp2_c = Path(m2.run(cwd=str(d2_cpu), output=False))
+    with openmc.StatePoint(sp2_c) as sc, openmc.StatePoint(sp2_g) as sg:
+        z = abs(sg.keff.n - sc.keff.n) / max(np.hypot(sc.keff.s, sg.keff.s), 1e-6)
+        assert z < 3.5, f"Generic kernel cylinder mismatch: CPU={sc.keff}, GPU={sg.keff} (z={z:.2f})"
+    # Cached generic kernel must run well below a fresh Triton JIT compile
+    assert dt_reuse < 30.0, f"Generic kernel did not reuse cache cleanly: dt={dt_reuse:.1f}s"
 

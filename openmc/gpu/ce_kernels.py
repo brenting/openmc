@@ -83,6 +83,11 @@ SRC_E_WATT = tl.constexpr(1)
 SRC_E_MAXWELL = tl.constexpr(2)
 SRC_E_UNIFORM = tl.constexpr(3)
 
+# S(alpha, beta) elastic scattering types (must match ce_xs_ir.py)
+SAB_EL_NONE = tl.constexpr(0)
+SAB_EL_COHERENT = tl.constexpr(1)
+SAB_EL_INCOHERENT = tl.constexpr(2)
+
 PI_F64 = tl.constexpr(3.141592653589793)
 TWO_PI_F64 = tl.constexpr(6.283185307179586)
 SQRT_PI_F64 = tl.constexpr(1.7724538509055159)
@@ -298,6 +303,45 @@ def _ce_eval_sab_xs(
     val_in = y0 + r * (y1 - y0)
     val = tl.where(E <= e0_all, y0_all, tl.where(E >= e1_all, y1_all, val_in))
     return tl.where(active, val, 0.0)
+
+
+@triton.jit
+def _ce_eval_sab_el_xs(
+    sab_idx, E, active,
+    sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+    sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
+):
+    """Evaluate S(alpha, beta) coherent or incoherent elastic microscopic cross section."""
+    s_safe = tl.where(active, sab_idx, 0)
+    el_t = tl.load(sab_el_type_ptr + s_safe, mask=active, other=0)
+    out = tl.zeros_like(E)
+
+    is_coh = active & (el_t == SAB_EL_COHERENT)
+    if tl.sum(is_coh.to(tl.int32), axis=0) > 0:
+        st = tl.load(sab_el_start_ptr + s_safe, mask=is_coh, other=0)
+        cnt = tl.load(sab_el_count_ptr + s_safe, mask=is_coh, other=1)
+        e0 = tl.load(sab_el_e_ptr + st, mask=is_coh, other=1.0e30)
+        above = is_coh & (E >= e0) & (cnt > 0)
+        e_last = tl.load(sab_el_e_ptr + st + tl.maximum(cnt - 1, 0), mask=above, other=1.0e30)
+        in_r = above & (E > e0) & (E <= e_last) & (cnt > 1)
+        idx_in = _ce_lower_bound_index(sab_el_e_ptr, st, cnt, E, in_r)
+        i_bragg = tl.where(E > e_last, cnt - 1, tl.where(E <= e0, 0, idx_in))
+        sf = tl.load(sab_el_s_ptr + st + tl.where(above, i_bragg, 0), mask=above, other=0.0)
+        out = tl.where(above, sf / tl.where(above, E, 1.0), out)
+
+    is_inc = active & (el_t == SAB_EL_INCOHERENT)
+    if tl.sum(is_inc.to(tl.int32), axis=0) > 0:
+        bxs = tl.load(sab_el_bound_ptr + s_safe, mask=is_inc, other=0.0)
+        dw = tl.load(sab_el_dw_ptr + s_safe, mask=is_inc, other=0.0)
+        x = 2.0 * E * dw
+        xs_i = tl.where(
+            x < 1.0e-8,
+            bxs * (1.0 - x),
+            0.5 * bxs * (1.0 - tl.math.exp(-2.0 * x)) / tl.where(x >= 1.0e-8, x, 1.0),
+        )
+        out = tl.where(is_inc, xs_i, out)
+
+    return tl.where(active, out, 0.0)
 
 
 @triton.jit
@@ -582,12 +626,15 @@ def _ce_eval_mat_xs(
     e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
     nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
     sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+    sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+    sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
     urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
     urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
     urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
     HAS_SAB: tl.constexpr,
+    HAS_SAB_EL: tl.constexpr,
     HAS_URR: tl.constexpr,
     HAS_KAPPA_FISSION: tl.constexpr,
     HAS_HEATING_LOCAL: tl.constexpr,
@@ -638,6 +685,12 @@ def _ce_eval_mat_xs(
                         sidx, E, do_sab,
                         sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
                     )
+                    if HAS_SAB_EL:
+                        xs_sab = xs_sab + _ce_eval_sab_el_xs(
+                            sidx, E, do_sab,
+                            sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+                            sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
+                        )
                     xt = tl.where(do_sab, xt - sfrac * xel + sfrac * xs_sab, xt)
                     xel = tl.where(do_sab, (1.0 - sfrac) * xel + sfrac * xs_sab, xel)
 
@@ -672,6 +725,8 @@ def _ce_eval_mat_xs_fast(
     e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
     nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
     sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+    sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+    sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
     urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
@@ -679,6 +734,7 @@ def _ce_eval_mat_xs_fast(
     urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
     HAS_MAT_MACRO: tl.constexpr,
     HAS_SAB: tl.constexpr,
+    HAS_SAB_EL: tl.constexpr,
     HAS_URR: tl.constexpr,
     HAS_KAPPA_FISSION: tl.constexpr,
     HAS_HEATING_LOCAL: tl.constexpr,
@@ -832,12 +888,14 @@ def _ce_eval_mat_xs_fast(
                 e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
                 nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
                 sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+                sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+                sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
                 nuc_urr_idx_ptr,
                 urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
                 urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
                 urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
                 urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-                HAS_SAB, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
+                HAS_SAB, HAS_SAB_EL, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
             )
             sig_t = tl.where(use_slow, st_s, sig_t)
             sig_abs = tl.where(use_slow, sa_s, sig_abs)
@@ -857,12 +915,14 @@ def _ce_eval_mat_xs_fast(
             e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
             nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
             sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+            sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+            sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
             nuc_urr_idx_ptr,
             urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
             urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
             urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
             urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-            HAS_SAB, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
+            HAS_SAB, HAS_SAB_EL, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
         )
 
     return sig_t, sig_abs, sig_fiss, sig_nuf, sig_hl, sig_kf
@@ -2366,6 +2426,65 @@ def _ce_sample_sab_cont_scatter(
 
 
 @triton.jit
+def _ce_sample_sab_el_scatter(
+    sab_idx, E, rng, active,
+    sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+    sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
+):
+    """Sample S(alpha, beta) coherent or incoherent elastic scattering cosine (E_out == E)."""
+    s_safe = tl.where(active, sab_idx, 0)
+    el_t = tl.load(sab_el_type_ptr + s_safe, mask=active, other=0)
+    mu = tl.zeros_like(E)
+
+    is_coh = active & (el_t == SAB_EL_COHERENT)
+    if tl.sum(is_coh.to(tl.int32), axis=0) > 0:
+        st = tl.load(sab_el_start_ptr + s_safe, mask=is_coh, other=0)
+        cnt = tl.load(sab_el_count_ptr + s_safe, mask=is_coh, other=1)
+        e0 = tl.load(sab_el_e_ptr + st, mask=is_coh, other=1.0e30)
+        e_last = tl.load(sab_el_e_ptr + st + tl.maximum(cnt - 1, 0), mask=is_coh, other=1.0e30)
+        in_r = is_coh & (E > e0) & (E <= e_last) & (cnt > 1)
+        idx_in = _ce_lower_bound_index(sab_el_e_ptr, st, cnt, E, in_r)
+        i_bragg = tl.where(E > e_last, cnt - 1, tl.where(E <= e0, 0, idx_in))
+        s_max = tl.load(sab_el_s_ptr + st + tl.where(is_coh, i_bragg, 0), mask=is_coh, other=1.0)
+        rng, xi = _pcg64_next(rng, True)
+        prob = xi * s_max
+
+        s0 = tl.load(sab_el_s_ptr + st, mask=is_coh, other=1.0)
+        lo = tl.zeros(E.shape, dtype=tl.int32)
+        hi = tl.where(is_coh, i_bragg, 0)
+        need = is_coh & (i_bragg > 0) & (prob > s0)
+        go = need & (hi - lo > 1)
+        step = 0
+        while (step < 16) & (tl.sum(go.to(tl.int32), axis=0) > 0):
+            mid = (lo + hi) >> 1
+            sm = tl.load(sab_el_s_ptr + st + mid, mask=go, other=0.0)
+            lo = tl.where(go & (sm < prob), mid, lo)
+            hi = tl.where(go & (sm >= prob), mid, hi)
+            go = need & (hi - lo > 1)
+            step = step + 1
+        k_bragg = tl.where(need, hi, 0)
+        ek = tl.load(sab_el_e_ptr + st + tl.where(is_coh, k_bragg, 0), mask=is_coh, other=0.0)
+        mu_c = tl.minimum(tl.maximum(1.0 - 2.0 * ek / tl.where(is_coh, E, 1.0), -1.0), 1.0)
+        mu = tl.where(is_coh, mu_c, mu)
+
+    is_inc = active & (el_t == SAB_EL_INCOHERENT)
+    if tl.sum(is_inc.to(tl.int32), axis=0) > 0:
+        dw = tl.load(sab_el_dw_ptr + s_safe, mask=is_inc, other=0.0)
+        c = 2.0 * E * dw
+        rng, xi = _pcg64_next(rng, True)
+        arg = tl.maximum(xi + (1.0 - xi) * tl.math.exp(-2.0 * c), 1.0e-300)
+        mu_i = tl.where(
+            c < 1.0e-8,
+            2.0 * xi - 1.0,
+            1.0 + tl.math.log(arg) / tl.where(c >= 1.0e-8, c, 1.0),
+        )
+        mu_i = tl.minimum(tl.maximum(mu_i, -1.0), 1.0)
+        mu = tl.where(is_inc, mu_i, mu)
+
+    return E, mu, rng
+
+
+@triton.jit
 def _ce_elastic_scatter(
     nidx, E, ux, uy, uz, kT, rng, active,
     nuc_awr_ptr, nuc_elastic_ang_ptr,
@@ -2831,6 +2950,8 @@ def ce_advance_kernel(
     e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
     nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
     sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+    sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+    sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
     urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
@@ -2895,6 +3016,7 @@ def ce_advance_kernel(
     HAS_EFUNC: tl.constexpr,
     HAS_MAT_MACRO: tl.constexpr,
     HAS_SAB: tl.constexpr,
+    HAS_SAB_EL: tl.constexpr,
     HAS_URR: tl.constexpr,
     HAS_HEATING_LOCAL: tl.constexpr,
     HAS_KAPPA_FISSION: tl.constexpr,
@@ -3013,12 +3135,14 @@ def ce_advance_kernel(
                 e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
                 nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
                 sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+                sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+                sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
                 nuc_urr_idx_ptr,
                 urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
                 urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
                 urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
                 urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-                HAS_MAT_MACRO, HAS_SAB, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
+                HAS_MAT_MACRO, HAS_SAB, HAS_SAB_EL, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
             )
             sig_t = tl.where(need_xs, tl.where(is_mat, st_n, 0.0), sig_t)
             sig_abs = tl.where(need_xs, tl.where(is_mat, sa_n, 0.0), sig_abs)
@@ -3305,6 +3429,8 @@ def _ce_collision_step(
     sab_c_tab_start_ptr, sab_c_tab_count_ptr,
     sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
     sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
+    sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+    sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
     urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
@@ -3368,6 +3494,7 @@ def _ce_collision_step(
     HAS_KAPPA_FISSION: tl.constexpr,
     HAS_SAB: tl.constexpr,
     HAS_SAB_CONT: tl.constexpr,
+    HAS_SAB_EL: tl.constexpr,
     HAS_URR: tl.constexpr,
     HAS_FISSION: tl.constexpr,
     HAS_KM: tl.constexpr,
@@ -3441,6 +3568,7 @@ def _ce_collision_step(
     sel_sab = tl.full([BLOCK_SIZE], -1, tl.int32)
     sel_sfrac = tl.zeros_like(E)
     sel_xsab = tl.zeros_like(E)
+    sel_xsab_el = tl.zeros_like(E)
 
     j = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
     lm = active & (~picked_n) & (j < n_count)
@@ -3464,6 +3592,7 @@ def _ce_collision_step(
         sidx = tl.full([BLOCK_SIZE], -1, tl.int32)
         sfrac = tl.zeros_like(E)
         xsab = tl.zeros_like(E)
+        xsab_el = tl.zeros_like(E)
         if HAS_SAB:
             sidx_c = tl.load(mat_nuc_sab_idx_ptr + slot, mask=lm, other=-1)
             use_s = lm & (sidx_c >= 0)
@@ -3473,11 +3602,20 @@ def _ce_collision_step(
                 if tl.sum(do_s.to(tl.int32), axis=0) > 0:
                     sf_c = tl.load(mat_nuc_sab_frac_ptr + slot, mask=do_s, other=0.0)
                     xs_s = _ce_eval_sab_xs(sidx_c, E, do_s, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr)
+                    xs_s_el = tl.zeros_like(E)
+                    if HAS_SAB_EL:
+                        xs_s_el = _ce_eval_sab_el_xs(
+                            sidx_c, E, do_s,
+                            sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+                            sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
+                        )
+                        xs_s = xs_s + xs_s_el
                     xt = tl.where(do_s, xt - sf_c * xel + sf_c * xs_s, xt)
                     xel = tl.where(do_s, (1.0 - sf_c) * xel + sf_c * xs_s, xel)
                     sidx = tl.where(do_s, sidx_c, sidx)
                     sfrac = tl.where(do_s, sf_c, sfrac)
                     xsab = tl.where(do_s, xs_s, xsab)
+                    xsab_el = tl.where(do_s, xs_s_el, xsab_el)
 
         acc_n = tl.where(lm, acc_n + dens * xt, acc_n)
         hit = lm & ((acc_n >= cutoff_n) | (j + 1 == n_count))
@@ -3492,6 +3630,7 @@ def _ce_collision_step(
         sel_sab = tl.where(hit, sidx, sel_sab)
         sel_sfrac = tl.where(hit, sfrac, sel_sfrac)
         sel_xsab = tl.where(hit, xsab, sel_xsab)
+        sel_xsab_el = tl.where(hit, xsab_el, sel_xsab_el)
         picked_n = picked_n | hit
         j = j + 1
         lm = active & (~picked_n) & (j < n_count)
@@ -3691,42 +3830,60 @@ def _ce_collision_step(
                 is_sab = has_s & (xi_sb * sel_xel < sel_sfrac * sel_xsab)
         is_el = is_el_tot & (~is_sab)
 
-        # 4a) S(alpha, beta) thermal scattering (discrete + continuous incoherent_inelastic)
+        # 4a) S(alpha, beta) thermal scattering (elastic + discrete/continuous inelastic)
         if HAS_SAB:
             if tl.sum(is_sab.to(tl.int32), axis=0) > 0:
                 E_s = E
                 mu_s = tl.zeros_like(E)
-                if HAS_SAB_CONT:
-                    s_safe_c = tl.where(is_sab, sel_sab, 0)
-                    c_idx = tl.load(sab_cont_idx_ptr + s_safe_c, mask=is_sab, other=-1)
-                    is_sab_c = is_sab & (c_idx >= 0)
-                    is_sab_d = is_sab & (c_idx < 0)
-                    if tl.sum(is_sab_c.to(tl.int32), axis=0) > 0:
-                        E_sc, mu_sc, rng = _ce_sample_sab_cont_scatter(
-                            c_idx, E, rng, is_sab_c,
-                            sab_c_e_start_ptr, sab_c_e_count_ptr, sab_c_e_in_ptr,
-                            sab_c_tab_start_ptr, sab_c_tab_count_ptr,
-                            sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
-                            sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
+                if HAS_SAB_EL:
+                    rng, xi_sel = _pcg64_next(rng, True)
+                    is_sab_el = is_sab & (sel_xsab_el > 0.0) & (xi_sel * sel_xsab < sel_xsab_el)
+                    is_sab_inel = is_sab & (~is_sab_el)
+                    if tl.sum(is_sab_el.to(tl.int32), axis=0) > 0:
+                        E_se, mu_se, rng = _ce_sample_sab_el_scatter(
+                            sel_sab, E, rng, is_sab_el,
+                            sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+                            sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
                         )
-                        E_s = tl.where(is_sab_c, E_sc, E_s)
-                        mu_s = tl.where(is_sab_c, mu_sc, mu_s)
-                    if tl.sum(is_sab_d.to(tl.int32), axis=0) > 0:
-                        E_sd, mu_sd, rng = _ce_sample_sab_scatter(
-                            sel_sab, E, rng, is_sab_d,
+                        E_s = tl.where(is_sab_el, E_se, E_s)
+                        mu_s = tl.where(is_sab_el, mu_se, mu_s)
+                else:
+                    is_sab_inel = is_sab
+
+                if tl.sum(is_sab_inel.to(tl.int32), axis=0) > 0:
+                    if HAS_SAB_CONT:
+                        s_safe_c = tl.where(is_sab_inel, sel_sab, 0)
+                        c_idx = tl.load(sab_cont_idx_ptr + s_safe_c, mask=is_sab_inel, other=-1)
+                        is_sab_c = is_sab_inel & (c_idx >= 0)
+                        is_sab_d = is_sab_inel & (c_idx < 0)
+                        if tl.sum(is_sab_c.to(tl.int32), axis=0) > 0:
+                            E_sc, mu_sc, rng = _ce_sample_sab_cont_scatter(
+                                c_idx, E, rng, is_sab_c,
+                                sab_c_e_start_ptr, sab_c_e_count_ptr, sab_c_e_in_ptr,
+                                sab_c_tab_start_ptr, sab_c_tab_count_ptr,
+                                sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
+                                sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
+                            )
+                            E_s = tl.where(is_sab_c, E_sc, E_s)
+                            mu_s = tl.where(is_sab_c, mu_sc, mu_s)
+                        if tl.sum(is_sab_d.to(tl.int32), axis=0) > 0:
+                            E_sd, mu_sd, rng = _ce_sample_sab_scatter(
+                                sel_sab, E, rng, is_sab_d,
+                                sab_e_start_ptr, sab_e_count_ptr, sab_n_eout_ptr, sab_n_mu_ptr,
+                                sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr,
+                                sab_e_in_ptr, sab_e_out_ptr, sab_mu_out_ptr,
+                            )
+                            E_s = tl.where(is_sab_d, E_sd, E_s)
+                            mu_s = tl.where(is_sab_d, mu_sd, mu_s)
+                    else:
+                        E_si, mu_si, rng = _ce_sample_sab_scatter(
+                            sel_sab, E, rng, is_sab_inel,
                             sab_e_start_ptr, sab_e_count_ptr, sab_n_eout_ptr, sab_n_mu_ptr,
                             sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr,
                             sab_e_in_ptr, sab_e_out_ptr, sab_mu_out_ptr,
                         )
-                        E_s = tl.where(is_sab_d, E_sd, E_s)
-                        mu_s = tl.where(is_sab_d, mu_sd, mu_s)
-                else:
-                    E_s, mu_s, rng = _ce_sample_sab_scatter(
-                        sel_sab, E, rng, is_sab,
-                        sab_e_start_ptr, sab_e_count_ptr, sab_n_eout_ptr, sab_n_mu_ptr,
-                        sab_skewed_ptr, sab_eout_off_ptr, sab_mu_off_ptr,
-                        sab_e_in_ptr, sab_e_out_ptr, sab_mu_out_ptr,
-                    )
+                        E_s = tl.where(is_sab_inel, E_si, E_s)
+                        mu_s = tl.where(is_sab_inel, mu_si, mu_s)
                 rng, xi_ps = _pcg64_next(rng, True)
                 usx, usy, usz = _ce_rotate_angle(ux, uy, uz, mu_s, xi_ps)
                 E_new = tl.where(is_sab, E_s, E_new)
@@ -3976,6 +4133,8 @@ def ce_collision_kernel(
     sab_c_tab_start_ptr, sab_c_tab_count_ptr,
     sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
     sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
+    sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+    sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
     urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
@@ -4041,6 +4200,7 @@ def ce_collision_kernel(
     HAS_KAPPA_FISSION: tl.constexpr,
     HAS_SAB: tl.constexpr,
     HAS_SAB_CONT: tl.constexpr,
+    HAS_SAB_EL: tl.constexpr,
     HAS_URR: tl.constexpr,
     HAS_FISSION: tl.constexpr,
     HAS_KM: tl.constexpr,
@@ -4122,6 +4282,8 @@ def ce_collision_kernel(
         sab_c_tab_start_ptr, sab_c_tab_count_ptr,
         sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
         sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
+        sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+        sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
         nuc_urr_idx_ptr,
         urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
         urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
@@ -4172,7 +4334,7 @@ def ce_collision_kernel(
         IS_EIGENVALUE, CREATE_FISSION_FIXED, SURVIVAL_BIASING,
         HAS_COLLISION_TALLIES, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
         HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
-        HAS_SAB, HAS_SAB_CONT, HAS_URR, HAS_FISSION, HAS_KM, HAS_CORR, HAS_NBODY,
+        HAS_SAB, HAS_SAB_CONT, HAS_SAB_EL, HAS_URR, HAS_FISSION, HAS_KM, HAS_CORR, HAS_NBODY,
         HAS_WW, WW_MESH_TYPE, WW_REG_ZUNB,
     )
 
@@ -4280,6 +4442,8 @@ def ce_transport_persistent_kernel(
     sab_c_tab_start_ptr, sab_c_tab_count_ptr,
     sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
     sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
+    sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+    sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
     nuc_urr_idx_ptr,
     urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
     urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
@@ -4352,6 +4516,7 @@ def ce_transport_persistent_kernel(
     HAS_MAT_MACRO: tl.constexpr,
     HAS_SAB: tl.constexpr,
     HAS_SAB_CONT: tl.constexpr,
+    HAS_SAB_EL: tl.constexpr,
     HAS_URR: tl.constexpr,
     HAS_FISSION: tl.constexpr,
     HAS_KM: tl.constexpr,
@@ -4466,12 +4631,14 @@ def ce_transport_persistent_kernel(
                 e_grid_ptr, xs_tot_ptr, xs_el_ptr, xs_abs_ptr, xs_fiss_ptr, xs_nufiss_ptr,
                 nuc_fiss_q_ptr, xs_hl_901_ptr, xs_hl_qfiss_ptr,
                 sab_e_max_ptr, sab_e_start_ptr, sab_e_count_ptr, sab_e_in_ptr, sab_xs_ptr,
+                sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+                sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
                 nuc_urr_idx_ptr,
                 urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
                 urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
                 urr_inel_thresh_ptr, urr_inel_start_ptr, urr_inel_count_ptr,
                 urr_energy_ptr, urr_cdf_ptr, urr_el_ptr, urr_fiss_ptr, urr_ng_ptr, urr_inel_xs_ptr,
-                HAS_MAT_MACRO, HAS_SAB, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
+                HAS_MAT_MACRO, HAS_SAB, HAS_SAB_EL, HAS_URR, HAS_KAPPA_FISSION, HAS_HEATING_LOCAL,
             )
             sig_t = tl.where(need_xs, tl.where(is_mat, st_n, 0.0), sig_t)
             sig_abs = tl.where(need_xs, tl.where(is_mat, sa_n, 0.0), sig_abs)
@@ -4688,6 +4855,8 @@ def ce_transport_persistent_kernel(
                 sab_c_tab_start_ptr, sab_c_tab_count_ptr,
                 sab_c_tab_mu_start_ptr, sab_c_tab_nmu_ptr,
                 sab_c_eout_ptr, sab_c_p_ptr, sab_c_c_ptr, sab_c_mu_ptr,
+                sab_el_type_ptr, sab_el_start_ptr, sab_el_count_ptr,
+                sab_el_bound_ptr, sab_el_dw_ptr, sab_el_e_ptr, sab_el_s_ptr,
                 nuc_urr_idx_ptr,
                 urr_e_start_ptr, urr_e_count_ptr, urr_n_cdf_ptr, urr_interp_ptr, urr_mult_smooth_ptr,
                 urr_e_min_ptr, urr_e_max_ptr, urr_tab_offset_ptr,
@@ -4738,7 +4907,7 @@ def ce_transport_persistent_kernel(
                 IS_EIGENVALUE, CREATE_FISSION_FIXED, SURVIVAL_BIASING,
                 HAS_COLLISION_TALLIES, HAS_REG_MESH, HAS_CYL_MESH, HAS_EFUNC,
                 HAS_HEATING_LOCAL, HAS_KAPPA_FISSION,
-                HAS_SAB, HAS_SAB_CONT, HAS_URR, HAS_FISSION, HAS_KM, HAS_CORR, HAS_NBODY,
+                HAS_SAB, HAS_SAB_CONT, HAS_SAB_EL, HAS_URR, HAS_FISSION, HAS_KM, HAS_CORR, HAS_NBODY,
                 HAS_WW, WW_MESH_TYPE, WW_REG_ZUNB,
             )
             if IS_EIGENVALUE:

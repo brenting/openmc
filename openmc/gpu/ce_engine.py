@@ -218,6 +218,7 @@ class CEGPUSimulation:
         device: str | torch.device = "cuda",
         pid_offset: int = 0,
         source_capacity: int | None = None,
+        specialize_kernel: bool = True,
     ):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA GPU is not available; cannot run OpenMC GPU backend.")
@@ -236,6 +237,7 @@ class CEGPUSimulation:
         self.blocks_per_sm = max(1, int(blocks_per_sm))
         self.max_surf_steps = int(max_surf_steps)
         self.sort_active = bool(sort_active)
+        self.specialize_kernel = bool(specialize_kernel)
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -255,6 +257,13 @@ class CEGPUSimulation:
         self.survival_biasing = bool(model.settings.survival_biasing)
         self.create_fission_fixed = bool(getattr(model.settings, "create_fission_neutrons", True))
         self.max_particle_events = int(model.settings.max_particle_events or 1_000_000)
+
+        self.trigger_active = bool(getattr(model.settings, "trigger_active", False)) and self.is_eigenvalue
+        self.trigger_max_batches = int(getattr(model.settings, "trigger_max_batches", None) or self.n_batches)
+        self.trigger_batch_interval = max(
+            1, int(getattr(model.settings, "trigger_batch_interval", 1) or 1)
+        )
+        self.keff_trigger = getattr(model.settings, "keff_trigger", None)
 
         cutoff_cfg = getattr(model.settings, "cutoff", None) or {}
         self.wgt_cutoff = float(cutoff_cfg.get("weight", 0.25))
@@ -613,6 +622,8 @@ class CEGPUSimulation:
             xs.sab_c_tab_start, xs.sab_c_tab_count,
             xs.sab_c_tab_mu_start, xs.sab_c_tab_nmu,
             xs.sab_c_eout, xs.sab_c_p, xs.sab_c_c, xs.sab_c_mu,
+            xs.sab_el_type, xs.sab_el_start, xs.sab_el_count,
+            xs.sab_el_bound, xs.sab_el_dw, xs.sab_el_e, xs.sab_el_s,
             xs.nuc_urr_idx,
             xs.urr_e_start, xs.urr_e_count, xs.urr_n_cdf, xs.urr_interp, xs.urr_mult_smooth,
             xs.urr_e_min, xs.urr_e_max, xs.urr_tab_offset,
@@ -662,7 +673,7 @@ class CEGPUSimulation:
             self.wgt_cutoff, self.wgt_survive,
             BLOCK_SIZE=self.block_size,
             REFILL_THRESH=refill_thresh,
-            MAX_LEVELS=g.max_coord_levels,
+            MAX_LEVELS=(g.max_coord_levels if self.specialize_kernel else max(4, g.max_coord_levels)),
             INF_DIST=1.0e30,
             SENSE_TOL=1.0e-12,
             COINC_TOL=1.0e-10,
@@ -678,30 +689,31 @@ class CEGPUSimulation:
             HAS_EFUNC=t.has_efunc_filter,
             HAS_HEATING_LOCAL=(xs.has_heating_local and t.has_heating_local_tally),
             HAS_KAPPA_FISSION=(xs.has_kappa_fission and t.has_kappa_fission_tally),
-            HAS_MAT_MACRO=xs.has_mat_macro,
-            HAS_SAB=xs.has_sab,
-            HAS_SAB_CONT=xs.has_sab_cont,
-            HAS_URR=xs.has_urr,
-            HAS_FISSION=xs.has_fission,
-            HAS_KM=xs.has_km,
-            HAS_CORR=xs.has_corr,
-            HAS_NBODY=xs.has_nbody,
+            HAS_MAT_MACRO=(xs.has_mat_macro if self.specialize_kernel else True),
+            HAS_SAB=(xs.has_sab if self.specialize_kernel else True),
+            HAS_SAB_CONT=(xs.has_sab_cont if self.specialize_kernel else True),
+            HAS_SAB_EL=(xs.has_sab_el if self.specialize_kernel else True),
+            HAS_URR=(xs.has_urr if self.specialize_kernel else True),
+            HAS_FISSION=(xs.has_fission if self.specialize_kernel else True),
+            HAS_KM=(xs.has_km if self.specialize_kernel else True),
+            HAS_CORR=(xs.has_corr if self.specialize_kernel else True),
+            HAS_NBODY=(xs.has_nbody if self.specialize_kernel else True),
             HAS_WW=ww.has_ww,
             WW_MESH_TYPE=ww.mesh_type,
             WW_REG_ZUNB=ww.reg_z_unbounded,
-            HAS_XPLANE=g.has_xplane,
-            HAS_YPLANE=g.has_yplane,
-            HAS_ZPLANE=g.has_zplane,
-            HAS_PLANE=g.has_plane,
-            HAS_XCYL=g.has_xcyl,
-            HAS_YCYL=g.has_ycyl,
-            HAS_ZCYL=g.has_zcyl,
-            HAS_SPHERE=g.has_sphere,
-            HAS_QUAD=g.has_quad,
-            HAS_WHITE_BC=g.has_white_bc,
-            HAS_LATTICE=g.has_lattice,
-            HAS_TRANSLATION=g.has_translation,
-            HAS_NEIGHBOR_LIST=g.has_neighbor_list,
+            HAS_XPLANE=(g.has_xplane if self.specialize_kernel else True),
+            HAS_YPLANE=(g.has_yplane if self.specialize_kernel else True),
+            HAS_ZPLANE=(g.has_zplane if self.specialize_kernel else True),
+            HAS_PLANE=(g.has_plane if self.specialize_kernel else True),
+            HAS_XCYL=(g.has_xcyl if self.specialize_kernel else True),
+            HAS_YCYL=(g.has_ycyl if self.specialize_kernel else True),
+            HAS_ZCYL=(g.has_zcyl if self.specialize_kernel else True),
+            HAS_SPHERE=(g.has_sphere if self.specialize_kernel else True),
+            HAS_QUAD=(g.has_quad if self.specialize_kernel else True),
+            HAS_WHITE_BC=(g.has_white_bc if self.specialize_kernel else True),
+            HAS_LATTICE=(g.has_lattice if self.specialize_kernel else True),
+            HAS_TRANSLATION=(g.has_translation if self.specialize_kernel else True),
+            HAS_NEIGHBOR_LIST=(g.has_neighbor_list if self.specialize_kernel else True),
             num_warps=self.num_warps,
             num_stages=1,
         )
@@ -753,6 +765,8 @@ class CEGPUSimulation:
                 xs.e_grid, xs.xs_total, xs.xs_elastic, xs.xs_absorption, xs.xs_fission, xs.xs_nu_fission,
                 xs.nuc_fiss_q, xs.xs_hl_901, xs.xs_hl_qfiss,
                 xs.sab_e_max, xs.sab_e_start, xs.sab_e_count, xs.sab_e_in, xs.sab_xs,
+                xs.sab_el_type, xs.sab_el_start, xs.sab_el_count,
+                xs.sab_el_bound, xs.sab_el_dw, xs.sab_el_e, xs.sab_el_s,
                 xs.nuc_urr_idx,
                 xs.urr_e_start, xs.urr_e_count, xs.urr_n_cdf, xs.urr_interp, xs.urr_mult_smooth,
                 xs.urr_e_min, xs.urr_e_max, xs.urr_tab_offset,
@@ -798,7 +812,7 @@ class CEGPUSimulation:
                 self.sec_count, self.sec_cap,
                 BLOCK_SIZE=self.block_size,
                 MAX_SURF_STEPS=self.max_surf_steps,
-                MAX_LEVELS=g.max_coord_levels,
+                MAX_LEVELS=(g.max_coord_levels if self.specialize_kernel else max(4, g.max_coord_levels)),
                 INF_DIST=1.0e30,
                 SENSE_TOL=1.0e-12,
                 COINC_TOL=1.0e-10,
@@ -809,27 +823,28 @@ class CEGPUSimulation:
                 HAS_REG_MESH=t.has_mesh_tally,
                 HAS_CYL_MESH=t.has_cyl_mesh_tally,
                 HAS_EFUNC=t.has_efunc_filter,
-                HAS_MAT_MACRO=xs.has_mat_macro,
-                HAS_SAB=xs.has_sab,
-                HAS_URR=xs.has_urr,
+                HAS_MAT_MACRO=(xs.has_mat_macro if self.specialize_kernel else True),
+                HAS_SAB=(xs.has_sab if self.specialize_kernel else True),
+                HAS_SAB_EL=(xs.has_sab_el if self.specialize_kernel else True),
+                HAS_URR=(xs.has_urr if self.specialize_kernel else True),
                 HAS_HEATING_LOCAL=(xs.has_heating_local and t.has_heating_local_tally),
                 HAS_KAPPA_FISSION=(xs.has_kappa_fission and t.has_kappa_fission_tally),
                 HAS_WW=ww.has_ww,
                 WW_MESH_TYPE=ww.mesh_type,
                 WW_REG_ZUNB=ww.reg_z_unbounded,
-                HAS_XPLANE=g.has_xplane,
-                HAS_YPLANE=g.has_yplane,
-                HAS_ZPLANE=g.has_zplane,
-                HAS_PLANE=g.has_plane,
-                HAS_XCYL=g.has_xcyl,
-                HAS_YCYL=g.has_ycyl,
-                HAS_ZCYL=g.has_zcyl,
-                HAS_SPHERE=g.has_sphere,
-                HAS_QUAD=g.has_quad,
-                HAS_WHITE_BC=g.has_white_bc,
-                HAS_LATTICE=g.has_lattice,
-                HAS_TRANSLATION=g.has_translation,
-                HAS_NEIGHBOR_LIST=g.has_neighbor_list,
+                HAS_XPLANE=(g.has_xplane if self.specialize_kernel else True),
+                HAS_YPLANE=(g.has_yplane if self.specialize_kernel else True),
+                HAS_ZPLANE=(g.has_zplane if self.specialize_kernel else True),
+                HAS_PLANE=(g.has_plane if self.specialize_kernel else True),
+                HAS_XCYL=(g.has_xcyl if self.specialize_kernel else True),
+                HAS_YCYL=(g.has_ycyl if self.specialize_kernel else True),
+                HAS_ZCYL=(g.has_zcyl if self.specialize_kernel else True),
+                HAS_SPHERE=(g.has_sphere if self.specialize_kernel else True),
+                HAS_QUAD=(g.has_quad if self.specialize_kernel else True),
+                HAS_WHITE_BC=(g.has_white_bc if self.specialize_kernel else True),
+                HAS_LATTICE=(g.has_lattice if self.specialize_kernel else True),
+                HAS_TRANSLATION=(g.has_translation if self.specialize_kernel else True),
+                HAS_NEIGHBOR_LIST=(g.has_neighbor_list if self.specialize_kernel else True),
                 num_warps=self.num_warps,
                 num_stages=1,
             )
@@ -882,6 +897,8 @@ class CEGPUSimulation:
                     xs.sab_c_tab_start, xs.sab_c_tab_count,
                     xs.sab_c_tab_mu_start, xs.sab_c_tab_nmu,
                     xs.sab_c_eout, xs.sab_c_p, xs.sab_c_c, xs.sab_c_mu,
+                    xs.sab_el_type, xs.sab_el_start, xs.sab_el_count,
+                    xs.sab_el_bound, xs.sab_el_dw, xs.sab_el_e, xs.sab_el_s,
                     xs.nuc_urr_idx,
                     xs.urr_e_start, xs.urr_e_count, xs.urr_n_cdf, xs.urr_interp, xs.urr_mult_smooth,
                     xs.urr_e_min, xs.urr_e_max, xs.urr_tab_offset,
@@ -939,13 +956,14 @@ class CEGPUSimulation:
                     HAS_EFUNC=t.has_efunc_filter,
                     HAS_HEATING_LOCAL=(xs.has_heating_local and t.has_heating_local_tally),
                     HAS_KAPPA_FISSION=(xs.has_kappa_fission and t.has_kappa_fission_tally),
-                    HAS_SAB=xs.has_sab,
-                    HAS_SAB_CONT=xs.has_sab_cont,
-                    HAS_URR=xs.has_urr,
-                    HAS_FISSION=xs.has_fission,
-                    HAS_KM=xs.has_km,
-                    HAS_CORR=xs.has_corr,
-                    HAS_NBODY=xs.has_nbody,
+                    HAS_SAB=(xs.has_sab if self.specialize_kernel else True),
+                    HAS_SAB_CONT=(xs.has_sab_cont if self.specialize_kernel else True),
+                    HAS_SAB_EL=(xs.has_sab_el if self.specialize_kernel else True),
+                    HAS_URR=(xs.has_urr if self.specialize_kernel else True),
+                    HAS_FISSION=(xs.has_fission if self.specialize_kernel else True),
+                    HAS_KM=(xs.has_km if self.specialize_kernel else True),
+                    HAS_CORR=(xs.has_corr if self.specialize_kernel else True),
+                    HAS_NBODY=(xs.has_nbody if self.specialize_kernel else True),
                     HAS_WW=ww.has_ww,
                     WW_MESH_TYPE=ww.mesh_type,
                     WW_REG_ZUNB=ww.reg_z_unbounded,
@@ -1216,7 +1234,20 @@ class CEGPUSimulation:
                     print("  =========   ========   ====================", flush=True)
 
             G = self.gen_per_batch
-            for batch in range(1, self.n_batches + 1):
+            has_keff_trig = (
+                self.is_eigenvalue
+                and self.trigger_active
+                and isinstance(self.keff_trigger, dict)
+                and ("threshold" in self.keff_trigger)
+            )
+            max_batches = (
+                max(self.n_batches, self.trigger_max_batches)
+                if has_keff_trig
+                else self.n_batches
+            )
+            last_batch = 0
+            for batch in range(1, max_batches + 1):
+                last_batch = batch
                 t_b0 = time.perf_counter()
                 is_active = batch > self.n_inactive
                 gt_batch_acc = np.zeros(4, dtype=np.float64)
@@ -1295,6 +1326,35 @@ class CEGPUSimulation:
                     w_info = f" (sec waves: {wave_sizes})" if wave_sizes else ""
                     print(f" Simulating batch {batch}/{self.n_batches} ... leakage={gt[3]:.5f}{w_info}", flush=True)
 
+                if (
+                    has_keff_trig
+                    and batch >= self.n_batches
+                    and n_realizations >= 2
+                    and ((batch - self.n_batches) % self.trigger_batch_interval == 0)
+                ):
+                    k_act_cur = np.array(
+                        k_generation[self.n_inactive * G :], dtype=np.float64
+                    )
+                    k_gen_m = float(np.mean(k_act_cur))
+                    k_gen_s = float(np.std(k_act_cur, ddof=1) / math.sqrt(k_act_cur.size))
+                    k_cur_mean, k_cur_std = compute_combined_keff(
+                        n_realizations, gt_sum, gt_sum_sq,
+                        k_col_abs, k_col_tra, k_abs_tra,
+                        k_gen_m, k_gen_s,
+                    )
+                    trig_type = str(self.keff_trigger.get("type", "std_dev"))
+                    thresh = float(self.keff_trigger["threshold"])
+                    if trig_type == "std_dev":
+                        met = k_cur_std <= thresh
+                    elif trig_type == "variance":
+                        met = (k_cur_std * k_cur_std) <= thresh
+                    elif trig_type == "rel_err":
+                        met = (k_cur_mean != 0.0) and ((k_cur_std / abs(k_cur_mean)) <= thresh)
+                    else:
+                        met = False
+                    if met:
+                        break
+
             torch.cuda.synchronize(self.device)
             t_sim = time.perf_counter() - t_sim0
             n_lost = int(self.lost_count.item())
@@ -1323,7 +1383,7 @@ class CEGPUSimulation:
             }
 
             if output:
-                rate = (self.n_particles * self.n_batches * G) / max(t_sim, 1e-9)
+                rate = (self.n_particles * last_batch * G) / max(t_sim, 1e-9)
                 print(f"\n =======================>  GPU CE TIMING  <=======================")
                 print(f" Simulation time: {t_sim:.4f} s ({rate:,.0f} particles/s), lost={n_lost}")
                 if self.is_eigenvalue:
@@ -1337,14 +1397,14 @@ class CEGPUSimulation:
                     else:
                         print(f" Leakage Fraction     = {lk_m:.5f}")
 
-            sp_path = self.cwd / f"statepoint.{self.n_batches}.h5"
+            sp_path = self.cwd / f"statepoint.{last_batch}.h5"
             write_statepoint(
                 sp_path,
                 self.model,
                 n_particles=self.n_particles,
-                n_batches=self.n_batches,
+                n_batches=last_batch,
                 n_inactive=self.n_inactive,
-                current_batch=self.n_batches,
+                current_batch=last_batch,
                 n_realizations=n_realizations,
                 seed=self.seed,
                 global_tallies=global_tallies,

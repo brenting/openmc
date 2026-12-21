@@ -42,6 +42,11 @@ EDIST_MAXWELL = 3
 EDIST_EVAPORATION = 4
 EDIST_WATT = 5
 
+# S(alpha, beta) elastic scattering types
+SAB_EL_NONE = 0
+SAB_EL_COHERENT = 1
+SAB_EL_INCOHERENT = 2
+
 # Boltzmann constant in eV/K (matches OpenMC K_BOLTZMANN = 8.617333262e-5)
 K_BOLTZMANN_EV_K = 8.617333262e-5
 
@@ -364,6 +369,15 @@ class _CEBuilder:
         self.sab_c_p: list[float] = []
         self.sab_c_c: list[float] = []
         self.sab_c_mu: list[float] = []
+
+        # Elastic S(alpha, beta) pool (coherent Bragg edges + incoherent Debye-Waller)
+        self.sab_el_type: list[int] = []
+        self.sab_el_start: list[int] = []
+        self.sab_el_count: list[int] = []
+        self.sab_el_bound: list[float] = []
+        self.sab_el_dw: list[float] = []
+        self.sab_el_e: list[float] = []
+        self.sab_el_s: list[float] = []
 
         # Unresolved Resonance Region (URR) probability tables pool
         self.urr_e_start: list[int] = []
@@ -813,6 +827,39 @@ class _CEBuilder:
                 raise NotImplementedError(
                     f"S(a,b) distribution type '{dtype_str}' in {sab_path} is not yet supported."
                 )
+
+            if "elastic" in tg:
+                el_grp = tg["elastic"]
+                el_dist = el_grp["distribution"]
+                el_dtype = el_dist.attrs.get("type", b"")
+                if isinstance(el_dtype, bytes):
+                    el_dtype = el_dtype.decode("ascii")
+                if el_dtype == "coherent_elastic":
+                    coh = np.asarray(el_grp["xs"][()], dtype=np.float64)
+                    self.sab_el_type.append(SAB_EL_COHERENT)
+                    self.sab_el_start.append(len(self.sab_el_e))
+                    self.sab_el_count.append(int(coh.shape[1]))
+                    self.sab_el_bound.append(0.0)
+                    self.sab_el_dw.append(0.0)
+                    self.sab_el_e.extend(coh[0].tolist())
+                    self.sab_el_s.extend(coh[1].tolist())
+                elif el_dtype == "incoherent_elastic":
+                    inc = np.asarray(el_grp["xs"][()], dtype=np.float64).ravel()
+                    self.sab_el_type.append(SAB_EL_INCOHERENT)
+                    self.sab_el_start.append(0)
+                    self.sab_el_count.append(0)
+                    self.sab_el_bound.append(float(inc[0]))
+                    self.sab_el_dw.append(float(inc[1]))
+                else:
+                    raise NotImplementedError(
+                        f"S(a,b) elastic distribution type '{el_dtype}' in {sab_path} is not yet supported."
+                    )
+            else:
+                self.sab_el_type.append(SAB_EL_NONE)
+                self.sab_el_start.append(0)
+                self.sab_el_count.append(0)
+                self.sab_el_bound.append(0.0)
+                self.sab_el_dw.append(0.0)
             return idx, nuc_names
 
 
@@ -1019,6 +1066,15 @@ class CompiledCEXS:
     sab_c_c: torch.Tensor
     sab_c_mu: torch.Tensor
 
+    # Elastic S(alpha, beta) tables (coherent Bragg + incoherent Debye-Waller)
+    sab_el_type: torch.Tensor
+    sab_el_start: torch.Tensor
+    sab_el_count: torch.Tensor
+    sab_el_bound: torch.Tensor
+    sab_el_dw: torch.Tensor
+    sab_el_e: torch.Tensor
+    sab_el_s: torch.Tensor
+
     # Unresolved Resonance Region (URR) probability tables
     urr_e_start: torch.Tensor
     urr_e_count: torch.Tensor
@@ -1042,6 +1098,7 @@ class CompiledCEXS:
     has_mat_macro: bool = False
     has_sab: bool = False
     has_sab_cont: bool = False
+    has_sab_el: bool = False
     has_urr: bool = False
     has_fission: bool = False
     has_km: bool = False
@@ -1518,8 +1575,14 @@ def compile_ce_xs(
         mat_urr_emin[m_idx] = u_emin
         mat_urr_emax[m_idx] = u_emax
 
-        # Build material-level unionized macroscopic XS grid if within VRAM budget
-        if m_items_compiled:
+        # Build material-level unionized macroscopic XS grid if within VRAM budget.
+        # Skip materials with coherent-elastic S(a,b) so Bragg-edge step discontinuities
+        # and exact S_i/E dependence are evaluated directly without linear interpolation.
+        has_coh_el = any(
+            s_idx >= 0 and builder.sab_el_type[s_idx] == SAB_EL_COHERENT
+            for _, _, s_idx, _ in m_items_compiled
+        )
+        if m_items_compiled and not has_coh_el:
             grid_parts: list[np.ndarray] = []
             for ni, _, s_idx, _ in m_items_compiled:
                 grid_parts.append(e_grid_chunks[ni])
@@ -1556,6 +1619,18 @@ def compile_ce_xs(
                             s_xs = np.asarray(builder.sab_xs[se0 : se0 + sec], dtype=np.float64)
                             xel = np.interp(u_grid[below], ng, xs_el_chunks[ni])
                             xs_s = np.interp(u_grid[below], s_ein, s_xs)
+                            if builder.sab_el_type[s_idx] == SAB_EL_INCOHERENT:
+                                eb = u_grid[below]
+                                x = 2.0 * eb * builder.sab_el_dw[s_idx]
+                                xs_el_s = np.where(
+                                    x < 1.0e-8,
+                                    builder.sab_el_bound[s_idx] * (1.0 - x),
+                                    0.5
+                                    * builder.sab_el_bound[s_idx]
+                                    * (1.0 - np.exp(-2.0 * x))
+                                    / np.where(x >= 1.0e-8, x, 1.0),
+                                )
+                                xs_s = xs_s + xs_el_s
                             xt[below] = xt[below] - sfrac * xel + sfrac * xs_s
                     m_tot += dens * xt
                     m_abs += dens * xab
@@ -1808,6 +1883,13 @@ def compile_ce_xs(
         sab_c_p=_tf(builder.sab_c_p),
         sab_c_c=_tf(builder.sab_c_c, 1.0),
         sab_c_mu=_tf(builder.sab_c_mu),
+        sab_el_type=_ti(builder.sab_el_type, 0),
+        sab_el_start=_ti(builder.sab_el_start, 0),
+        sab_el_count=_ti(builder.sab_el_count, 1),
+        sab_el_bound=_tf(builder.sab_el_bound, 0.0),
+        sab_el_dw=_tf(builder.sab_el_dw, 0.0),
+        sab_el_e=_tf(builder.sab_el_e, 0.0),
+        sab_el_s=_tf(builder.sab_el_s, 0.0),
         urr_e_start=_ti(builder.urr_e_start),
         urr_e_count=_ti(builder.urr_e_count, 1),
         urr_n_cdf=_ti(builder.urr_n_cdf, 1),
@@ -1828,6 +1910,7 @@ def compile_ce_xs(
         has_mat_macro=bool(np.any(mat_has_macro != 0)),
         has_sab=(len(builder.sab_e_max) > 0),
         has_sab_cont=(len(builder.sab_c_e_start) > 0),
+        has_sab_el=any(t != SAB_EL_NONE for t in builder.sab_el_type),
         has_urr=(len(builder.urr_e_start) > 0),
         has_fission=bool(np.any(nuc_fissionable != 0)),
         has_km=(len(builder.km_e_start) > 0),

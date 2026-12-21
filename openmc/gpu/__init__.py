@@ -75,6 +75,7 @@ def run_model(
     load_balance: bool = False,
     distributed: bool | None = None,
     warmup: bool = False,
+    specialize_kernel: bool = True,
 ) -> Path:
     """Run an OpenMC Model on 1 or more CUDA GPUs and write an OpenMC-compatible statepoint.
 
@@ -179,6 +180,7 @@ def run_model(
             blocks_per_sm=blocks_per_sm,
             sort_active=sort_active,
             device=target_device,
+            specialize_kernel=specialize_kernel,
         )
         return sim.run(output=output, warmup=warmup)
 
